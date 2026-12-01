@@ -7,6 +7,7 @@
 import type {
   Act,
   Blueprint,
+  Branch,
   Character,
   Choice,
   CheckOutcome,
@@ -34,6 +35,15 @@ type Payload = Record<string, unknown>
 const S = (v: unknown, d = '') => asString(v, d)
 const A = (v: unknown) => asStringArray(v)
 const N = (v: unknown, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+
+const STAT_LABELS: Record<string, string> = { vigor: '元气', will: '心志', insight: '洞察', guile: '机变' }
+
+/** 从已有人物里挑一个在场的，用来写选项文案。 */
+function npcNameOf(p: Payload, participants: string[]): string {
+  const chars = asArray<Record<string, unknown>>(p['characters'])
+  const hit = chars.find((c) => participants.includes(S(c['id'])))
+  return S(hit?.['name'], '在场的人')
+}
 
 const GENRE_ERA: Record<string, string> = {
   悬疑志怪: '旧历年间的临海城邦，官署与庙堂之外，另有一套不成文的规矩在运转',
@@ -349,6 +359,32 @@ function genCartography(p: Payload): { locations: GameLocation[] } {
 
 /* ────────────────────────── level ────────────────────────── */
 
+/**
+ * 从一章正文里挑出「必须发生的事」。
+ * 优先取叙述句（不是对白），按位置均匀取样，保证覆盖整章而不是开头几句。
+ */
+function canonEvents(text: string, want: number, rng: () => number): string[] {
+  const clean = (x: string) => x.trim().replace(/\s+/g, '').replace(/^[」”"』]+/, '').replace(/[「“"『]+$/, '')
+  const sentences = splitSentences(text)
+    .map(clean)
+    .filter((x) => x.length >= 12 && x.length <= 64 && !/^[「“"『]/.test(x))
+    // 纯对白里带着引号，作为"叙述"读起来别扭：只剩一句引号话的句子剔掉
+    .filter((x) => !/[“”「」『』"]/.test(x))
+  const pool = sentences.length ? sentences : splitSentences(text).map((x) => truncate(x.trim(), 60)).filter(Boolean)
+  if (!pool.length) return ['这一场，书里只写了一句话。']
+  const out: string[] = []
+  const step = Math.max(1, Math.floor(pool.length / Math.max(1, want)))
+  for (let k = 0; k < want && k * step < pool.length; k++) {
+    const cand = pool[Math.min(pool.length - 1, k * step + Math.floor(rng() * Math.min(3, step)))]!
+    if (!out.includes(cand)) out.push(cand)
+  }
+  for (const cand of pool) {
+    if (out.length >= want) break
+    if (!out.includes(cand)) out.push(cand)
+  }
+  return out.slice(0, want)
+}
+
 function genLevel(p: Payload): {
   acts: Act[]
   scenes: Scene[]
@@ -372,19 +408,23 @@ function genLevel(p: Payload): {
     ? chapters.map((c, i) => ({
         title: S(c['title'], `第${i + 1}章`),
         summary: truncate(splitSentences(S(c['text'])).slice(0, 2).join(''), 80),
+        text: S(c['text']),
       }))
-    : [{ title: '第一章', summary: '' }]
+    : [{ title: '第一章', summary: '', text: '' }]
 
   const sceneCount = Math.min(8, Math.max(5, chapterList.length))
   const perAct = Math.max(2, Math.ceil(sceneCount / 3))
   const scenes: Scene[] = []
 
   for (let i = 0; i < sceneCount; i++) {
-    const ch = chapterList[Math.min(i, chapterList.length - 1)]!
+    const chIndex = Math.min(i, chapterList.length - 1)
+    const ch = chapterList[chIndex]!
+    const chText = ch.text
     const locId = locIds.length ? locIds[i % locIds.length]! : 'loc_1'
     const actIndex = Math.min(2, Math.floor(i / perAct))
     const participants = party.length ? [party[i % party.length]!] : []
     if (party.length > 1 && rng() > 0.35) participants.push(party[(i + 1) % party.length]!)
+    const mustEvents = canonEvents(chText, 3, rng)
     scenes.push({
       id: `scene_${i + 1}`,
       actId: `act_${actIndex + 1}`,
@@ -392,11 +432,7 @@ function genLevel(p: Payload): {
       locationId: locId,
       summary: ch.summary || `你到了${locName(locId)}。有些事必须在这里问清楚。`,
       atmosphere: S(locations.find((l) => S(l['id']) === locId)?.['atmosphere'], '安静'),
-      beats: [
-        `抵达${locName(locId)}`,
-        pick(['察觉一处不对劲', '有人先开了口', '发现一件不属于这里的东西', '听见不该出现的声音'], rng),
-        pick(['被要求做出选择', '线索指向更深的地方', '冲突被迫提前'], rng),
-      ],
+      beats: mustEvents.map((e) => truncate(e, 24)),
       participants: Array.from(new Set(participants)),
       objective: pick(['问出那一夜发生了什么', '确认某个人的去向', '找到那样东西', '活着离开这里', '让对方先亮出底牌'], rng),
       exits: [],
@@ -406,6 +442,13 @@ function genLevel(p: Payload): {
         success: pick(['你把话递到了对方不得不接的位置。', '线索自己浮了上来。', '你没有被看见。'], rng),
         failure: pick(['话说重了，门关上了一半。', '有什么东西被你惊动了。', '你留下了痕迹。'], rng),
       },
+      mustEvents,
+      sourceRef: {
+        chapter: Math.min(chapterList.length, chIndex + 1),
+        title: ch.title,
+        excerpt: truncate(mustEvents.join('') || chText, 220),
+      },
+      branches: [],
     })
   }
 
@@ -414,10 +457,58 @@ function genLevel(p: Payload): {
     const next = scenes[i + 1]
     if (next) s.exits.push({ to: next.id, label: next.title ? `前往${next.title}` : '继续往前', condition: '无' })
     const sameAct = scenes.filter((x) => x.actId === s.actId && x.id !== s.id && x.id !== next?.id)
+    let alt: Scene | undefined
     if (sameAct.length && rng() > 0.5) {
-      const alt = sameAct[Math.floor(rng() * sameAct.length)]!
+      alt = sameAct[Math.floor(rng() * sameAct.length)]!
       s.exits.push({ to: alt.id, label: '绕道去看看', condition: '无' })
     }
+
+    /* AVG 选项：一条跟着原典走，一条岔开，一条带检定，一条暗线（待展开） */
+    const stat = s.check?.stat ?? 'insight'
+    const statLabel = STAT_LABELS[stat] ?? stat
+    const branches: Branch[] = [
+      {
+        id: `br_${s.id}_canon`,
+        text: next ? `往${next.title}去` : '把这一夜走完',
+        intent: '跟随原著推进主线',
+        kind: 'canon',
+        to: next ? next.id : null,
+        covers: [0],
+      },
+      {
+        id: `br_${s.id}_side`,
+        text: alt ? `绕去${alt.title}看看` : `在${locName(s.locationId)}再走一圈`,
+        intent: '岔开主线，先摸清周围',
+        kind: 'side',
+        to: alt ? alt.id : null,
+        covers: [1],
+      },
+      {
+        id: `br_${s.id}_push`,
+        text: pick(
+          [`把话挑明，当面问清楚`, `直接问${npcNameOf(p, s.participants)}那句话`, `当场翻检那处痕迹`],
+          rng,
+        ),
+        intent: '正面推进，成败看这一下',
+        kind: 'canon',
+        to: next ? next.id : null,
+        check: { stat, dc: s.check?.dc ?? 11 },
+        effects: { stats: { [stat]: 1 } },
+        failEffects: { clocks: { danger: 1 }, stats: { will: -1 } },
+        covers: [2],
+      },
+      {
+        id: `br_${s.id}_secret`,
+        text: pick(['说出那个不该说的名字', '取出怀里那半枚东西', '问一句没人敢问的话'], rng),
+        intent: '触到原典之外的暗线',
+        kind: 'secret',
+        to: null,
+        requires: { stat, min: 7 },
+        hint: `${statLabel}不足 7，这句话你还问不出口`,
+        covers: [1, 2],
+      },
+    ]
+    s.branches = branches
   }
   if (scenes.length && !scenes[scenes.length - 1]!.exits.length) {
     scenes[scenes.length - 1]!.exits.push({ to: scenes[0]!.id, label: '回到起点', condition: '无' })
@@ -498,6 +589,111 @@ function genLevel(p: Payload): {
     },
     victory: '走到终幕，并在最后一刻作出选择。',
     defeat: '元气归零，或危机累积至上限。',
+  }
+}
+
+/* ────────────────────────── scenesmith ────────────────────────── */
+
+/**
+ * 待展开的分支被选中时，现场写一场。
+ * 它必须能接回主线（rejoin），否则玩家会掉进一条没有出口的岔路。
+ */
+function genScene(p: Payload): { scene: Record<string, unknown> } {
+  const rng = seeded(`${S(p['title'], 's')}:scenesmith:${S((p['branch'] as Record<string, unknown>)?.['id'], 'x')}:${S(p['branchText'])}`)
+  const branch = (p['branch'] ?? {}) as Record<string, unknown>
+  const from = (p['fromScene'] ?? {}) as Record<string, unknown>
+  const chars = asArray<Record<string, unknown>>(p['characters'])
+  const locations = asArray<Record<string, unknown>>(p['locations'])
+  const player = chars.find((c) => S(c['role']) === 'player')
+  const others = chars.filter((c) => S(c['role']) !== 'player')
+  const locId = S(from['locationId'], S(locations[0]?.['id'], 'loc_1'))
+  const locName = S(locations.find((l) => S(l['id']) === locId)?.['name'], '这里')
+  const rejoin = S(p['rejoin'])
+  const cast = others.slice(0, 2).map((c) => S(c['id'])).filter(Boolean)
+  const branchText = S(branch['text'], S(p['branchText'], '沿着这条路走下去'))
+  const titles = ['门后', '另一条路', '没有灯的那一段', '多余的一间屋子', '回头之前', '水面以下']
+  const id = S(p['newSceneId'], `scene_branch_${Math.abs(Math.round(rng() * 1e6))}`)
+
+  const branches: Branch[] = [
+    {
+      id: `br_${id}_back`,
+      text: rejoin ? '收手，回到刚才那条路上' : '收手，继续往前走',
+      intent: '收束这条岔路，回到原典主线',
+      kind: 'canon',
+      to: rejoin || null,
+      effects: { stats: { insight: 1 } },
+      covers: [0],
+    },
+    {
+      id: `br_${id}_deep`,
+      text: '再往深处走一点',
+      intent: '继续深入这条暗线',
+      kind: 'side',
+      to: null,
+      covers: [1],
+    },
+    {
+      id: `br_${id}_ask`,
+      text: pick(['问身边那个人一句', '先不出声，听一会儿', '把那处痕迹记下来'], rng),
+      intent: '从这条暗线里多拿一点东西',
+      kind: 'canon',
+      to: rejoin || null,
+      check: { stat: pick(['insight', 'guile', 'will'], rng), dc: 11 },
+      effects: { stats: { will: 1 } },
+      failEffects: { clocks: { danger: 1 } },
+      covers: [0, 1],
+    },
+  ]
+
+  return {
+    scene: {
+      id,
+      actId: S(from['actId'], 'act_1'),
+      title: pick(titles, rng),
+      locationId: locId,
+      summary: `你${branchText.replace(/^[「“]|[」”]$/g, '')}。${locName}在这一侧的规矩和外面不太一样。`,
+      atmosphere: S(from['atmosphere'], '安静'),
+      beats: [truncate(branchText, 24), '这条路上有事被藏起来了', '没有别人知道你在这里'],
+      participants: cast,
+      objective: pick(['把这条岔路走到底', '确认这里究竟藏着什么', '找到回去的路'], rng),
+      mustEvents: [
+        `你${branchText}，这件事在原书里没有写过。`,
+        '这条路上的一切，都得你自己判断。',
+      ],
+      branches,
+      ...(cast.length
+        ? {
+            check: {
+              stat: 'insight',
+              dc: 11,
+              success: '你看清了这条岔路通向哪里。',
+              failure: '你看漏了一处，代价延后到账。',
+            },
+          }
+        : {}),
+    },
+  }
+}
+
+/* ────────────────────────── guard ────────────────────────── */
+
+/** 原典校书人：模型的判定会被 coerceCanon 用本地硬证据校正。 */
+function genGuard(p: Payload): Record<string, unknown> {
+  const events = A(p['mustEvents'])
+  const narration = S(p['narration'])
+  if (Boolean(p['fresh'])) {
+    return { ok: true, fidelity: 72, note: '这条岔路原书没有写过，只核了人物有没有走样。', issues: [] }
+  }
+  const hit = events.filter((e) => {
+    const key = e.replace(/[^\u4e00-\u9fa5]/g, '').slice(0, 4)
+    return key.length >= 2 && narration.includes(key)
+  }).length
+  const fidelity = events.length ? Math.round((hit / events.length) * 80) + 15 : 60
+  return {
+    ok: events.length === 0 || hit > 0,
+    fidelity: clamp(fidelity, 5, 99),
+    note: hit ? `对上了 ${hit}/${events.length} 处原典事件。` : '这一段与原典的对应关系偏弱。',
+    issues: [],
   }
 }
 
@@ -692,7 +888,30 @@ function genNarrate(p: Payload): string {
     )
   }
 
-  const echo = echoIntent(S(p['playerInput']), seed, turn)
+  const choiceObj = (p['choice'] ?? {}) as Record<string, unknown>
+  const choiceKind = S(choiceObj['kind'])
+  const choiceIntent = S(choiceObj['intent'])
+  const playerName = S(p['playerName'])
+  const toYou = (line: string) => (playerName ? line.split(playerName).join('你') : line)
+  const fresh = Boolean(p['fresh'])
+
+  // 原典句 / 原典事件：把书里这一场的句子放进正文，让文字真的落在原著上
+  const canon = (p['canon'] ?? {}) as Record<string, unknown>
+  const mustEvents = asArray<unknown>(scene['mustEvents'])
+    .map((x) => S(x))
+    .filter((x) => x.length >= 4)
+  if (!fresh && mustEvents.length) {
+    paras.push(mustEvents.slice(0, 3).map(toYou).join(''))
+  } else if (!fresh && S(canon['excerpt'])) {
+    const first = splitSentences(S(canon['excerpt']))
+      .map((x) => x.trim())
+      .find((x) => x.length >= 10 && x.length <= 90)
+    if (first) paras.push(toYou(first))
+  }
+
+  // 选「原典」那条路时不要复述选项文案，只写书里发生的事
+  const echoSource = choiceKind === 'canon' ? '' : S(choiceObj['text']) || choiceIntent || S(p['playerInput'])
+  const echo = echoSource ? echoIntent(echoSource, seed, turn) : ''
   if (echo) paras.push(echo)
 
   // 台词与动作由气泡单独展示，正文不复述，只写场景、你的动作、检定的余波
@@ -814,6 +1033,10 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genCartography(payload))
     case 'level':
       return JSON.stringify(genLevel(payload))
+    case 'scenesmith':
+      return JSON.stringify(genScene(payload))
+    case 'guard':
+      return JSON.stringify(genGuard(payload))
     case 'validate':
       return JSON.stringify(genValidation(payload))
     case 'direct':

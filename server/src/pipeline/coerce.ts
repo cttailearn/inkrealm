@@ -9,6 +9,8 @@
 import type {
   Act,
   Blueprint,
+  Branch,
+  CanonVerdict,
   Character,
   CheckOutcome,
   Choice,
@@ -321,6 +323,17 @@ export function coerceLevel(raw: Record<string, unknown>): {
             },
           }
         : {}),
+      mustEvents: strList(sc['mustEvents'], 4),
+      ...(Object.keys(rec(sc['sourceRef'])).length
+        ? {
+            sourceRef: {
+              chapter: Math.max(1, Math.round(n(rec(sc['sourceRef'])['chapter'], i + 1))),
+              title: s(rec(sc['sourceRef'])['title']).slice(0, 30),
+              excerpt: s(rec(sc['sourceRef'])['excerpt']).slice(0, 300),
+            },
+          }
+        : {}),
+      branches: coerceBranches(sc['branches']),
     })
   }
 
@@ -332,6 +345,19 @@ export function coerceLevel(raw: Record<string, unknown>): {
       const next = scenes[(i + 1) % scenes.length]
       if (next && next.id !== sc.id) sc.exits.push({ to: next.id, label: '继续往前', condition: '无' })
       else if (scenes.length > 1) sc.exits.push({ to: scenes[0]!.id, label: '回到起点', condition: '无' })
+    }
+    sc.mustEvents = sc.mustEvents.length ? sc.mustEvents : sc.beats.slice(0, 3)
+    // 分支：清悬空目标，保证每一场至少有一条可走的路
+    sc.branches = sc.branches.filter((b) => b.to === null || ids.has(b.to))
+    if (!sc.branches.length) {
+      sc.branches = sc.exits.slice(0, 3).map((e, k) => ({
+        id: `br_${sc.id}_${k + 1}`,
+        text: e.label,
+        intent: '顺着原典往下走',
+        kind: 'canon' as const,
+        to: e.to,
+        covers: k < sc.mustEvents.length ? [k] : [],
+      }))
     }
   }
 
@@ -421,6 +447,169 @@ export function coerceLevel(raw: Record<string, unknown>): {
     victory: s(raw['victory']).slice(0, 160) || '走到终幕并作出选择。',
     defeat: s(raw['defeat']).slice(0, 160) || '元气归零或危机累积至上限。',
   }
+}
+
+/* ─────────────────────────── 分支与原典 ─────────────────────────── */
+
+const BRANCH_KINDS = new Set(['canon', 'side', 'secret', 'leave'])
+const CHECK_STATS = new Set(['vigor', 'will', 'insight', 'guile'])
+/** 出现在「某某说」前面却不可能是名字的字（功能字、助词、副词）。 */
+const NOT_NAME_CHAR = new Set('的了着过是没有不很就都也和与在把被让给对从向将或而但么呢吧啊之乎者也其此该又再还便却只才更最太仍已曾忽不没'.split(''))
+
+export function coerceBranch(raw: unknown, index: number): Branch | null {
+  const b = rec(raw)
+  const text = s(b['text']).slice(0, 60)
+  if (!text) return null
+  const kind = BRANCH_KINDS.has(s(b['kind'])) ? (s(b['kind']) as Branch['kind']) : 'canon'
+  const toRaw = b['to']
+  const req = rec(b['requires'])
+  const reqStat = s(req['stat'])
+  const requirements = {
+    ...(CHECK_STATS.has(reqStat) ? { stat: reqStat } : {}),
+    ...(Number.isFinite(Number(req['min'])) ? { min: clamp(Math.round(n(req['min'], 0)), 0, 20) } : {}),
+    ...(s(req['flag']) ? { flag: s(req['flag']).slice(0, 40) } : {}),
+    ...(s(req['item']) ? { item: s(req['item']).slice(0, 40) } : {}),
+    ...(s(req['visited']) ? { visited: s(req['visited']).slice(0, 40) } : {}),
+  }
+  const check = rec(b['check'])
+  const checkStat = s(check['stat'])
+  return {
+    id: s(b['id']).slice(0, 40) || `br_${index + 1}`,
+    text,
+    intent: s(b['intent']).slice(0, 80) || '推进',
+    kind,
+    to: typeof toRaw === 'string' && toRaw.trim() ? toRaw.trim() : null,
+    ...(Object.keys(requirements).length ? { requires: requirements } : {}),
+    ...(checkStat
+      ? { check: { stat: CHECK_STATS.has(checkStat) ? checkStat : 'insight', dc: clamp(Math.round(n(check['dc'], 12)), 6, 20) } }
+      : {}),
+    ...(Object.keys(rec(b['effects'])).length ? { effects: coerceDelta(rec(b['effects'])) } : {}),
+    ...(Object.keys(rec(b['failEffects'])).length ? { failEffects: coerceDelta(rec(b['failEffects'])) } : {}),
+    ...(Array.isArray(b['covers'])
+      ? { covers: (b['covers'] as unknown[]).map((x) => Math.round(n(x, -1))).filter((x) => x >= 0).slice(0, 4) }
+      : {}),
+    ...(s(b['hint']) ? { hint: s(b['hint']).slice(0, 60) } : {}),
+  }
+}
+
+export function coerceBranches(raw: unknown): Branch[] {
+  const arr = Array.isArray(raw) ? raw : list(rec(raw)['branches'])
+  const out: Branch[] = []
+  const seenIds = new Set<string>()
+  const seenText = new Set<string>()
+  for (let i = 0; i < arr.length && out.length < 6; i++) {
+    const b = coerceBranch(arr[i], out.length)
+    if (!b) continue
+    if (seenIds.has(b.id)) b.id = `${b.id}_${out.length}`
+    const key = b.text.replace(/\s+/g, '')
+    if (seenText.has(key)) continue
+    seenIds.add(b.id)
+    seenText.add(key)
+    out.push(b)
+  }
+  return out
+}
+
+/** 场景铸形师的产出：一条待展开的分支被选中时现场写一场。 */
+export function coerceScene(raw: Record<string, unknown>): Scene | null {
+  const sc = rec(raw['scene'] ?? raw)
+  const title = s(sc['title']).slice(0, 30)
+  if (!title) return null
+  const check = rec(sc['check'])
+  const statKey = s(check['stat'])
+  return {
+    id: s(sc['id']) || `scene_new`,
+    actId: s(sc['actId']) || 'act_1',
+    title,
+    locationId: s(sc['locationId']) || 'loc_1',
+    summary: s(sc['summary']).slice(0, 400) || title,
+    atmosphere: s(sc['atmosphere']).slice(0, 60) || '安静',
+    beats: strList(sc['beats'], 4),
+    participants: strList(sc['participants'], 4),
+    objective: s(sc['objective']).slice(0, 120) || '走到这一步要看清楚什么',
+    exits: [],
+    mustEvents: strList(sc['mustEvents'], 3),
+    branches: coerceBranches(sc['branches']),
+    ...(s(check['success'])
+      ? {
+          check: {
+            stat: CHECK_STATS.has(statKey) ? statKey : 'insight',
+            dc: clamp(Math.round(n(check['dc'], 11)), 6, 20),
+            success: s(check['success']).slice(0, 160) || '你过去了。',
+            failure: s(check['failure']).slice(0, 160) || '代价比想的更重。',
+          },
+        }
+      : {}),
+  }
+}
+
+/**
+ * 原典校书人：判断这段叙事有没有背离原著。
+ * 模型给的是判定，但真正的硬证据（覆盖率、越界人名）由本地核对补上，
+ * 所以模型挂了也不会失去判定能力。
+ */
+/** 叙事里是否演到了这件原典事件：认任意 6 字连续片段，容忍人称改写与标点差异。 */
+function coversEvent(narration: string, event: string): boolean {
+  const ev = event.replace(/[^\u4e00-\u9fa5]/g, '')
+  if (!ev) return false
+  if (ev.length <= 6) return narration.includes(ev)
+  for (let i = 0; i + 6 <= ev.length; i++) if (narration.includes(ev.slice(i, i + 6))) return true
+  return false
+}
+
+/** 这一回合真的演到了原典里的哪几件事（下标）。 */
+export function coveredIndexes(narration: string, events: string[]): number[] {
+  const out: number[] = []
+  events.forEach((ev, i) => {
+    if (coversEvent(narration, ev)) out.push(i)
+  })
+  return out
+}
+
+export function coerceCanon(
+  raw: Record<string, unknown>,
+  ctx: { quote: string; mustEvents: string[]; narration: string; names: string[]; places: string[]; fresh?: boolean },
+): CanonVerdict {
+  const issues: string[] = strList(raw['issues'], 4)
+  const narration = ctx.narration
+  // 覆盖率：叙事里只要出现原典事件的任意 6 字窗口，就算演到了这一件
+  const covered = ctx.mustEvents.filter((ev) => coversEvent(narration, ev)).length
+  const total = Math.max(1, ctx.mustEvents.length)
+  // 越界人名：叙事里出现"某某说：「…」"，但这个人不在人物表里。
+  // 只在"说话动词 + 冒号"这个强句式上判断，避免把"梁上一道影子"这类片段当名字。
+  const known = new Set(ctx.names)
+  const unknown: string[] = []
+  for (const m of narration.matchAll(/([\u4e00-\u9fa5]{2,3})(?=(?:说|道|问|答|喊|叫)(?:了)?[：:])/g)) {
+    const name = m[1]!
+    // 「婆没有」「忽然又」这类片段不是名字：含功能字的一律放过
+    if ([...name].some((ch) => NOT_NAME_CHAR.has(ch))) continue
+    if (!known.has(name) && ![...known].some((k) => k.includes(name) || name.includes(k))) unknown.push(name)
+    if (unknown.length >= 2) break
+  }
+  if (unknown.length) issues.push(`出现了人物表里没有的名字：${unknown.join('、')}`)
+  const fresh = Boolean(ctx.fresh)
+  // 忠实度以本地硬证据为准：模型打的分只在没有可核对事件时才采用。
+  // 现场补写的岔路原书没写过，不拿覆盖率算账，只看人物有没有走样。
+  const computed = fresh
+    ? clamp(72 - unknown.length * 25, 5, 100)
+    : clamp(Math.round((covered / total) * 70 + (unknown.length ? 10 : 25)), 5, 100)
+  const modelFidelity = Number(raw['fidelity'])
+  const fidelity =
+    !fresh && ctx.mustEvents.length === 0 && Number.isFinite(modelFidelity)
+      ? clamp(Math.round(modelFidelity), 0, 100)
+      : computed
+  const ok = fresh
+    ? unknown.length === 0
+    : raw['ok'] === undefined
+      ? unknown.length === 0 && covered > 0
+      : Boolean(raw['ok']) && unknown.length === 0
+  // 原典这一侧的数字由本地证据生成，免得「忠实度 72」配一句「对上了 2/3」自相矛盾
+  const note = fresh
+    ? s(raw['note']).slice(0, 160) || '这条岔路原书没有写过，只核了人物有没有走样。'
+    : ok
+      ? `本场把原典 ${ctx.mustEvents.length} 处关键事件都演到了。`
+      : `只演到 ${covered}/${total} 处原典事件，其余还需补上。`
+  return { ok, fidelity, note, quote: ctx.quote, issues }
 }
 
 export function coerceIssues(raw: Record<string, unknown>): Issue[] {

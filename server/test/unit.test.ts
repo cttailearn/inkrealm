@@ -5,8 +5,8 @@ import { parseJsonLoose, extractBalanced, asStringArray } from '../src/util/json
 import { splitNovel } from '../src/pipeline/chapters.ts'
 import { analyzeNovel } from '../src/llm/local/analyze.ts'
 import { generateLocal } from '../src/llm/local/engine.ts'
-import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
-import { initState, roll, applyDelta, checkEnding, MAX_TURNS } from '../src/game/engine.ts'
+import { coerceCast, coerceLevel, coerceDelta, coerceCanon, coerceScene } from '../src/pipeline/coerce.ts'
+import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
 
 /* ───────────── JSON 修复 ───────────── */
 
@@ -201,10 +201,15 @@ function tinyWorld() {
         locationId: 'loc_1',
         summary: '',
         atmosphere: '',
+        mustEvents: ['钟响了十七下', '徐婆婆没有说话'],
         beats: [],
         participants: ['char_1'],
         objective: '找到那样东西',
         exits: [{ to: 's2', label: '往深处走' }],
+        branches: [
+          { id: 'br_1', text: '跟着钟声走', intent: '追声', kind: 'canon' as const, to: 's2', covers: [0] },
+          { id: 'br_2', text: '盯住婆婆的袖口', intent: '试探', kind: 'secret' as const, to: null, covers: [1], requires: { stat: 'insight', min: 12 } },
+        ],
       },
       {
         id: 's2',
@@ -213,10 +218,14 @@ function tinyWorld() {
         locationId: 'loc_1',
         summary: '',
         atmosphere: '',
+        mustEvents: ['船已经离岸'],
         beats: [],
         participants: [],
         objective: '',
         exits: [{ to: 's1', label: '回去' }],
+        branches: [
+          { id: 'br_3', text: '回到岸上', intent: '折返', kind: 'canon' as const, to: 's1', covers: [0] },
+        ],
       },
     ],
     endings: [
@@ -289,4 +298,86 @@ test('checkEnding：坏结局在时钟满时触发，60 回合后强制收束', 
   assert.ok(hit, '危机满应触发坏结局')
   const late = { ...initState(bible as never, blueprint as never), turn: MAX_TURNS }
   assert.ok(checkEnding(blueprint as never, late))
+})
+
+/* ───────────── AVG：分支与原典 ───────────── */
+
+test('branchChoices：分支变成选项，条件不足时锁定并说明理由', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  const choices = branchChoices(blueprint as never, state)
+  assert.deepEqual(
+    choices.map((c) => c.id),
+    ['br_1', 'br_2'],
+  )
+  const secret = choices.find((c) => c.id === 'br_2')!
+  assert.equal(secret.locked, true)
+  assert.match(String(secret.hint), /不足/)
+  assert.equal(choices.find((c) => c.id === 'br_1')!.locked, false)
+  assert.ok(findBranch(blueprint as never, state, 'br_1'))
+  assert.equal(findBranch(blueprint as never, state, 'nope'), undefined)
+})
+
+test('requirementGap：属性不足给出可读理由，够则放行', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  assert.match(String(requirementGap(state, { stat: 'insight', min: 99 })), /不足/)
+  assert.equal(requirementGap(state, { stat: 'insight', min: 0 }), null)
+  assert.equal(requirementGap(state, undefined), null)
+})
+
+test('coerceCanon：叙事没碰到原典事件就判为不忠实', () => {
+  const verdict = coerceCanon(
+    {},
+    { quote: '钟响了十七下。', mustEvents: ['钟响了十七下'], narration: '雾散了，你往回走。', names: ['沈砚'], places: [] },
+  )
+  assert.equal(verdict.ok, false)
+  assert.ok(verdict.fidelity < 70, `fidelity=${verdict.fidelity}`)
+  assert.equal(verdict.quote, '钟响了十七下。')
+})
+
+test('coerceCanon：人物表以外的名字会被抓出来', () => {
+  const verdict = coerceCanon(
+    {},
+    {
+      quote: '',
+      mustEvents: ['钟响了十七下'],
+      narration: '钟响了十七下。柳无咎说：「走。」',
+      names: ['沈砚', '徐婆婆'],
+      places: [],
+    },
+  )
+  assert.equal(verdict.ok, false)
+  assert.ok(verdict.issues.some((x) => x.includes('柳无咎')), verdict.issues.join('|'))
+})
+
+test('coerceCanon：对得上时给出高忠实度', () => {
+  const verdict = coerceCanon(
+    {},
+    {
+      quote: '',
+      mustEvents: ['钟响了十七下', '徐婆婆没有说话'],
+      narration: '钟响了十七下。徐婆婆没有说话，只把头低下去。',
+      names: ['沈砚', '徐婆婆'],
+      places: [],
+    },
+  )
+  assert.equal(verdict.ok, true)
+  assert.ok(verdict.fidelity > 70, `fidelity=${verdict.fidelity}`)
+})
+
+test('coerceScene：场景铸形师的产出能补成一场可玩的戏', () => {
+  const scene = coerceScene({
+    scene: {
+      title: '门后',
+      summary: '门后是一段没有灯的走廊。',
+      mustEvents: ['你推门进去'],
+      branches: [{ id: 'b1', text: '继续往里走', kind: 'side', to: null }],
+    },
+  })
+  assert.ok(scene)
+  assert.equal(scene!.title, '门后')
+  assert.equal(scene!.mustEvents.length, 1)
+  assert.equal(scene!.branches[0]!.id, 'b1')
+  assert.equal(coerceScene({}), null)
 })

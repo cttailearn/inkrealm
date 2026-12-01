@@ -87,22 +87,27 @@ export function sceneParagraph(input: {
 }): string {
   const rng = seeded(`${input.seed}:env:${input.turn}`)
   const lex = lexiconFor(input.genres)
-  const a = phrase(lex.light, rng)
   const b = phrase(lex.air, rng)
   const c = phrase(lex.sound, rng)
   const d = phrase(lex.omen, rng)
+  const s = phrase(lex.stillness, rng)
+  const m = phrase(lex.motion, rng)
   const openers = [
-    `${input.locationName}。${a}，${b}。`,
-    `${input.locationName}还是老样子。${a}；${b}。`,
+    `${input.locationName}。${c}，${b}。`,
+    `${input.locationName}还是老样子。${b}。${s}。`,
     `回到${input.locationName}时，${b}。`,
   ]
   const middles = [
     `${c}，${d}。`,
-    `${c}。${d}。`,
+    `${d}。${m}。`,
     `你听见${c.replace(/^远处有/, '')}，${d}。`,
   ]
   const atmosphere = input.atmosphere ? `${input.atmosphere}。` : ''
-  return `${phrase(openers, rng)}${atmosphere}${phrase(middles, rng)}`
+  const opener = openers[Math.floor(rng() * openers.length)]!
+  // 开场句里已经用过的意象不再复用，免得同一段话里重复同一句
+  const pool = opener.includes(c) ? middles.filter((x) => !x.includes(c)) : middles
+  const middle = pool[Math.floor(rng() * pool.length)]!
+  return `${opener}${atmosphere}${middle}`
 }
 
 /* ─────────────── 同场景停留时的短句 ─────────────── */

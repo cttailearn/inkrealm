@@ -20,7 +20,7 @@ import type {
 } from '../../../shared/types.ts'
 import { runCompile } from '../pipeline/compile.ts'
 import { runTurn } from '../game/turn.ts'
-import { initState } from '../game/engine.ts'
+import { branchChoices, initState } from '../game/engine.ts'
 import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
 import {
@@ -33,6 +33,7 @@ import {
   readMeta,
   readNovel,
   readSession,
+  writeBlueprint,
   writeMeta,
   writeNovel,
   writeSession,
@@ -221,18 +222,8 @@ api.post('/projects/:id/sessions', (c) => {
   writeMeta({ ...meta, hasSave: true, updatedAt: nowIso() })
 
   const opening = blueprint.scenes.find((s) => s.id === session.state.sceneId)
-  // 开场就给三个能直接点的选项，玩家不用先想"我该打什么字"
-  const starters = blueprint.scenes.find((s) => s.id === session.state.sceneId)?.check
-    ? [
-        { id: 'start_look', text: '先看清这地方有什么', intent: '四处打量，把环境和人都收进眼里' },
-        { id: 'start_act', text: '直接动手，试那件该试的事', intent: '不多想，按目标开始行动' },
-        { id: 'start_wait', text: '按兵不动，先听动静', intent: '先观察，等别人先开口' },
-      ]
-    : [
-        { id: 'start_go', text: '往里走，看看深处', intent: '朝场景深处移动' },
-        { id: 'start_look', text: '先看清这地方有什么', intent: '四处打量，把环境和人都收进眼里' },
-        { id: 'start_ask', text: '找个在场的人问一句', intent: '向在场的人打听线索' },
-      ]
+  // 开场选项直接来自第一场设计好的分支，玩家不用先想「我该打什么字」
+  const starters = branchChoices(blueprint, session.state)
   return c.json({
     session,
     opening: {
@@ -263,9 +254,10 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
   if (!meta || !bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
   if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
 
-  const body = (await c.req.json().catch(() => ({}))) as { input?: string }
+  const body = (await c.req.json().catch(() => ({}))) as { input?: string; choiceId?: string }
+  const choiceId = (body.choiceId ?? '').trim()
   const input = (body.input ?? '').trim()
-  if (!input) return c.json({ error: '请先写下你要做的事' }, 400)
+  if (!choiceId && !input) return c.json({ error: '请先选一个选项，或写下你要做的事' }, 400)
 
   const settings = getSettings()
 
@@ -279,10 +271,13 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
         bible,
         blueprint,
         settings,
+        ...(choiceId ? { choiceId } : {}),
         input,
         emit,
         signal: c.req.raw.signal,
       })
+      // 玩家选了「原著没写到这里」的岔路，这一场是刚长出来的，要落盘
+      if (result.blueprintChanged) writeBlueprint(projectId, blueprint)
       const next: SessionData = {
         ...session,
         state: result.state as GameState,
@@ -294,7 +289,7 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
         ...meta,
         hasSave: true,
         updatedAt: nowIso(),
-        stats: { ...meta.stats, turns: next.turns.length },
+        stats: { ...meta.stats, turns: next.turns.length, scenes: blueprint.scenes.length },
       })
     } catch (err) {
       emit({ type: 'error', message: truncate(err instanceof Error ? err.message : String(err), 400) })

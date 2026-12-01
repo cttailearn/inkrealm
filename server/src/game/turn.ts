@@ -1,19 +1,26 @@
 /**
- * 一个回合
+ * 一个回合（AVG 版）
  *
- * 六个智能体依次/并行上场，但任何一个失败都不允许把回合搞崩：
- * 司命失败就当作平淡行动，演员失败就用留白，叙事者失败就用结构化叙述兜底。
- * 玩家看到的永远是一段能读的散文 + 一组能点的选项。
+ * 玩家的输入是一个选项，或者一句自由行动。回合沿着这样一条线走：
+ *
+ *   选了什么 → 去哪一场（没有这一场就现场写一场）→ 要不要检定
+ *   → 在场的人说话 → 叙事者按原典写正文 → 史官落账 → 原典校书人核对 → 给出下一组选项
+ *
+ * 任何一个智能体失败都不允许把回合搞崩：司命失败就当作平淡行动，
+ * 演员失败就用留白，叙事者失败就用结构化叙述兜底，校书人失败就只做本地核对。
  */
 
 import type {
   Blueprint,
+  Branch,
+  CanonVerdict,
   Character,
   Choice,
   Ending,
   GameState,
   Lang,
   NpcLine,
+  Scene,
   SessionData,
   Settings,
   StateDelta,
@@ -26,15 +33,27 @@ import type { AgentTrace } from '../../../shared/types.ts'
 import { makeBackend, type Backend } from '../llm/backend.ts'
 import { askJson, pMap, runRole, RoleError } from '../agents/role.ts'
 import { roleSystem } from '../agents/prompts.ts'
-import { coerceDelta, coerceDirector, coerceHooks, coerceNpc, coerceNpcList, type DirectorOut } from '../pipeline/coerce.ts'
+import {
+  coerceCanon,
+  coerceDelta,
+  coerceDirector,
+  coerceHooks,
+  coerceNpc,
+  coerceNpcList,
+  coerceScene,
+  coveredIndexes,
+  type DirectorOut,
+} from '../pipeline/coerce.ts'
 import {
   applyDelta,
+  branchChoices,
   checkEnding,
   currentScene,
-  exitChoices,
+  findBranch,
   location,
   moveTo,
   npcPool,
+  requirementGap,
   roll,
   stateBrief,
 } from './engine.ts'
@@ -45,6 +64,8 @@ export interface TurnOptions {
   bible: WorldBible
   blueprint: Blueprint
   settings: Settings
+  /** 玩家点的选项；与自由输入二选一 */
+  choiceId?: string
   input: string
   emit: (event: TurnEvent) => void
   signal?: AbortSignal
@@ -54,7 +75,11 @@ export interface TurnResult {
   record: TurnRecord
   state: GameState
   ending?: Ending
+  /** 回合中长出了新场景（待展开的分支被写出来了），调用方需要落盘 */
+  blueprintChanged: boolean
 }
+
+export class TurnError extends Error {}
 
 /** 叙事的长度约束，写进提示词。 */
 const VERBOSITY_HINT: Record<Settings['verbosity'], string> = {
@@ -94,14 +119,26 @@ function npcCard(c: Character) {
   }
 }
 
+/** 把原典信息整理成叙事者/校书人都能用的形状。 */
+function canonPayload(scene: Scene, playerName = '') {
+  // 原典事件里出现的玩家名字换成「你」：叙事与校书人比对的是同一份文本
+  const toYou = (line: string) => (playerName ? line.split(playerName).join('你') : line)
+  return {
+    chapter: scene.sourceRef?.chapter ?? 0,
+    title: scene.sourceRef?.title ?? '',
+    excerpt: scene.sourceRef?.excerpt ?? '',
+    mustEvents: scene.mustEvents.slice(0, 4).map(toYou),
+  }
+}
+
 export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   const { session, bible, blueprint, settings, emit, signal } = options
   const backend: Backend = await makeBackend(settings)
-  const input = options.input.trim().slice(0, 600) || '沉默地观察四周'
   const seed = `${session.id}:${session.state.turn}`
   const started = performance.now()
   const traces: AgentTrace[] = []
   const phases: { label: string; ms: number }[] = []
+  let blueprintChanged = false
 
   const phaseStart = (key: string, label: string) => emit({ type: 'phase', phase: key, label, status: 'start' })
   const phaseDone = (key: string, label: string, t: number) => {
@@ -116,6 +153,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
     turn: session.state.turn + 1,
     stats: { ...session.state.stats },
     clocks: { ...session.state.clocks },
+    covered: { ...(session.state.covered ?? {}) },
   }
   const sceneNow = currentScene(blueprint, state)
   const locNow = location(bible, sceneNow.locationId)
@@ -124,75 +162,163 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   let check: TurnRecord['check'] | undefined
   let narration = ''
   let delta: StateDelta = {}
+  let branch: Branch | undefined
+  let freshScene = false
 
-  /* ── 1. 司命：这一句话意味着什么 ── */
-  const tDirector = performance.now()
-  phaseStart('direct', `${AGENT_NAMES['director']}判定意图`)
-  let decision: DirectorOut
-  try {
-    const res = await askJson<DirectorOut>({
-      backend,
-      agent: 'director',
-      system: roleSystem('director'),
-      user: JSON.stringify({
-        task: 'direct',
-        title: bible.title,
-        turn: state.turn,
-        seed,
-        playerInput: input,
-        scene: {
-          id: sceneNow.id,
-          title: sceneNow.title,
-          summary: sceneNow.summary,
-          atmosphere: sceneNow.atmosphere,
-          objective: sceneNow.objective,
-          location: locNow ? `${locNow.name}（${locNow.atmosphere}）` : sceneNow.locationId,
-          exits: sceneNow.exits.map((e) => ({ to: e.to, label: e.label, condition: e.condition })),
-          participants: sceneNow.participants,
-          check: sceneNow.check ?? null,
-        },
-        state: stateBrief(bible, blueprint, state),
-        world,
-        characters: bible.characters.map(npcCard),
-        foreshadow: state.foreshadow,
-        agenda: state.agenda,
-      }),
-      coerce: (v) => coerceDirector(v, new Set(blueprint.scenes.map((s) => s.id)), new Set(bible.characters.map((c) => c.id))),
-      ...(signal ? { signal } : {}),
-    })
-    decision = res.value
-    traces.push(res.trace)
-  } catch (err) {
-    decision = {
-      intent: '打量',
-      tone: '克制',
-      transition: { to: null, reason: '' },
-      activatedNpcIds: sceneNow.participants.slice(0, 2),
-      check: null,
-      stakes: '对方在等你先动。',
-      suggestions: [],
+  /* ── 0. 选了什么 ── */
+  if (options.choiceId) {
+    branch = findBranch(blueprint, state, options.choiceId)
+    if (!branch) throw new TurnError('这个选项已经不在当前场景里了')
+    const gap = requirementGap(state, branch.requires)
+    if (gap) throw new TurnError(`这条路还走不通：${gap}`)
+  }
+  const input = (branch?.text ?? options.input).trim().slice(0, 600) || '沉默地观察四周'
+  let decision: DirectorOut | null = null
+
+  /* ── 1a. 选项路径：转场（必要时现场写一场） ── */
+  if (branch) {
+    let target = branch.to
+    if (target === null) {
+      const tSmith = performance.now()
+      phaseStart('smith', `${AGENT_NAMES['scenesmith']}补写岔路`)
+      const rejoin = sceneNow.exits[0]?.to ?? null
+      try {
+        const res = await askJson<Scene>({
+          backend,
+          agent: 'scenesmith',
+          system: roleSystem('scenesmith'),
+          user: JSON.stringify({
+            task: 'scenesmith',
+            title: bible.title,
+            branch: { id: branch.id, text: branch.text, intent: branch.intent, kind: branch.kind },
+            branchText: branch.text,
+            fromScene: {
+              id: sceneNow.id,
+              actId: sceneNow.actId,
+              title: sceneNow.title,
+              summary: sceneNow.summary,
+              atmosphere: sceneNow.atmosphere,
+              locationId: sceneNow.locationId,
+            },
+            rejoin,
+            newSceneId: `scene_x${blueprint.scenes.length + 1}`,
+            characters: bible.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+            locations: bible.locations.map((l) => ({ id: l.id, name: l.name })),
+            world,
+            mustEvents: sceneNow.mustEvents,
+            seed,
+          }),
+          coerce: (v) => coerceScene(v),
+          retries: 1,
+          ...(signal ? { signal } : {}),
+        })
+        traces.push(res.trace)
+        const made = normalizeFreshScene(res.value, blueprint, sceneNow)
+        blueprint.scenes.push(made)
+        blueprintChanged = true
+        target = made.id
+        freshScene = true
+      } catch (err) {
+        if (err instanceof RoleError) {
+          traces.push({ agent: 'scenesmith', label: AGENT_NAMES['scenesmith'], ms: 0, inputChars: 0, outputChars: 0, raw: err.message, ok: false })
+        }
+        const made = fallbackScene(branch, blueprint, sceneNow)
+        blueprint.scenes.push(made)
+        blueprintChanged = true
+        target = made.id
+        freshScene = true
+      }
+      phaseDone('smith', `${AGENT_NAMES['scenesmith']}补写岔路`, tSmith)
     }
-    if (err instanceof RoleError) traces.push({ agent: 'director', label: AGENT_NAMES['director'], ms: 0, inputChars: 0, outputChars: 0, raw: err.message, ok: false })
-  }
-  phaseDone('direct', `${AGENT_NAMES['director']}判定意图`, tDirector)
-  emit({ type: 'trace', trace: traces[traces.length - 1]! })
 
-  /* ── 2. 移动 ── */
-  if (decision.transition.to && decision.transition.to !== state.sceneId) {
-    moveTo(state, blueprint, decision.transition.to)
-    const moved = currentScene(blueprint, state)
-    emit({ type: 'scene', sceneId: moved.id, title: moved.title, locationId: moved.locationId, actId: moved.actId })
+    if (target && target !== state.sceneId) {
+      moveTo(state, blueprint, target)
+      const moved = currentScene(blueprint, state)
+      emit({ type: 'scene', sceneId: moved.id, title: moved.title, locationId: moved.locationId, actId: moved.actId, fresh: freshScene })
+    }
+
+    if (branch.check) {
+      check = roll({ seed: `${seed}:check`, stat: branch.check.stat, dc: branch.check.dc, state })
+      emit({ type: 'check', check })
+      state = applyDelta(state, check.success ? branch.effects ?? {} : branch.failEffects ?? {}, blueprint)
+    } else if (branch.effects) {
+      state = applyDelta(state, branch.effects, blueprint)
+    }
+
+    if (branch.covers?.length) {
+      const key = currentScene(blueprint, state).id
+      const merged = new Set([...(state.covered[key] ?? []), ...branch.covers])
+      state = { ...state, covered: { ...state.covered, [key]: Array.from(merged).sort((a, b) => a - b) } }
+    }
+
+    emit({ type: 'trace', trace: stubTrace('director', `选择：${branch.text}`) })
+  } else {
+    /* ── 1b. 自由行动：仍然交给司命判定 ── */
+    const tDirector = performance.now()
+    phaseStart('direct', `${AGENT_NAMES['director']}判定意图`)
+    try {
+      const res = await askJson<DirectorOut>({
+        backend,
+        agent: 'director',
+        system: roleSystem('director'),
+        user: JSON.stringify({
+          task: 'direct',
+          title: bible.title,
+          turn: state.turn,
+          seed,
+          playerInput: input,
+          scene: {
+            id: sceneNow.id,
+            title: sceneNow.title,
+            summary: sceneNow.summary,
+            atmosphere: sceneNow.atmosphere,
+            objective: sceneNow.objective,
+            location: locNow ? `${locNow.name}（${locNow.atmosphere}）` : sceneNow.locationId,
+            exits: sceneNow.exits.map((e) => ({ to: e.to, label: e.label, condition: e.condition })),
+            participants: sceneNow.participants,
+            check: sceneNow.check ?? null,
+          },
+          state: stateBrief(bible, blueprint, state),
+          world,
+          characters: bible.characters.map(npcCard),
+          foreshadow: state.foreshadow,
+          agenda: state.agenda,
+        }),
+        coerce: (v) => coerceDirector(v, new Set(blueprint.scenes.map((s) => s.id)), new Set(bible.characters.map((c) => c.id))),
+        ...(signal ? { signal } : {}),
+      })
+      decision = res.value
+      traces.push(res.trace)
+    } catch (err) {
+      decision = {
+        intent: '打量',
+        tone: '克制',
+        transition: { to: null, reason: '' },
+        activatedNpcIds: sceneNow.participants.slice(0, 2),
+        check: null,
+        stakes: '对方在等你先动。',
+        suggestions: [],
+      }
+      if (err instanceof RoleError) traces.push({ agent: 'director', label: AGENT_NAMES['director'], ms: 0, inputChars: 0, outputChars: 0, raw: err.message, ok: false })
+    }
+    phaseDone('direct', `${AGENT_NAMES['director']}判定意图`, tDirector)
+    emit({ type: 'trace', trace: traces[traces.length - 1]! })
+
+    if (decision.transition.to && decision.transition.to !== state.sceneId) {
+      moveTo(state, blueprint, decision.transition.to)
+      const moved = currentScene(blueprint, state)
+      emit({ type: 'scene', sceneId: moved.id, title: moved.title, locationId: moved.locationId, actId: moved.actId })
+    }
+    if (decision.check) {
+      check = roll({ seed: `${seed}:check`, stat: decision.check.stat, dc: decision.check.dc, state })
+      emit({ type: 'check', check })
+    }
   }
 
-  /* ── 3. 检定 ── */
-  if (decision.check) {
-    check = roll({ seed: `${seed}:check`, stat: decision.check.stat, dc: decision.check.dc, state })
-    emit({ type: 'check', check })
-  }
-
-  /* ── 4. 演员：让在场的人说话 ── */
+  /* ── 2. 演员：让在场的人说话 ── */
   const tAct = performance.now()
-  const pool = npcPool(bible, blueprint, state, decision.activatedNpcIds)
+  const activated = branch ? [] : (decision?.activatedNpcIds ?? [])
+  const pool = npcPool(bible, blueprint, state, activated)
   phaseStart('cast', `${AGENT_NAMES['actor']}入戏`)
   if (pool.length) {
     const sceneAfter = currentScene(blueprint, state)
@@ -202,10 +328,12 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
       turn: state.turn,
       seed,
       playerInput: input,
+      choice: branch ? { text: branch.text, intent: branch.intent, kind: branch.kind } : null,
       scene: { title: sceneAfter.title, atmosphere: sceneAfter.atmosphere, summary: sceneAfter.summary },
+      canon: canonPayload(sceneAfter),
       check: check ?? null,
-      tone: decision.tone,
-      stakes: decision.stakes,
+      tone: decision?.tone ?? '克制',
+      stakes: decision?.stakes ?? '',
     }
     try {
       if (settings.speed === 'fast') {
@@ -249,11 +377,13 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   phaseDone('cast', `${AGENT_NAMES['actor']}入戏`, tAct)
   for (const npc of npcs) emit({ type: 'npc', npc })
 
-  /* ── 5. 叙事者：把这一回合写成散文 ── */
+  /* ── 3. 叙事者：按原典把这一回合写成散文 ── */
   const tNarr = performance.now()
   phaseStart('narrate', `${AGENT_NAMES['narrator']}执笔`)
   const sceneAfter = currentScene(blueprint, state)
   const locAfter = location(bible, sceneAfter.locationId)
+  const player = bible.characters.find((c) => c.role === 'player')
+  const canon = canonPayload(sceneAfter, player?.name ?? '')
   try {
     const res = await runRole({
       backend,
@@ -265,13 +395,17 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
         turn: state.turn,
         seed,
         playerInput: input,
-        intent: decision.intent,
-        tone: decision.tone,
-        stakes: decision.stakes,
+        playerName: player?.name ?? '',
+        choice: branch ? { text: branch.text, intent: branch.intent, kind: branch.kind } : null,
+        intent: decision?.intent ?? branch?.intent ?? '推进',
+        tone: decision?.tone ?? '克制',
+        stakes: decision?.stakes ?? '',
         moved: sceneAfter.id !== sceneBefore,
+        fresh: freshScene,
         verbosity: settings.verbosity,
         lengthHint: VERBOSITY_HINT[settings.verbosity],
         langHint: LANG_HINT[settings.lang] ?? '',
+        canon,
         scene: {
           id: sceneAfter.id,
           title: sceneAfter.title,
@@ -279,6 +413,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
           atmosphere: sceneAfter.atmosphere,
           objective: sceneAfter.objective,
           locationName: locAfter?.name ?? sceneAfter.locationId,
+          mustEvents: sceneAfter.mustEvents,
         },
         world,
         npcs,
@@ -292,11 +427,11 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
     narration = res.text.trim()
     traces.push(res.trace)
   } catch {
-    narration = fallbackNarration(sceneAfter, npcs, check, decision)
+    narration = fallbackNarration(sceneAfter, npcs, check, branch)
   }
   phaseDone('narrate', `${AGENT_NAMES['narrator']}执笔`, tNarr)
 
-  /* ── 6. 史官：状态增量 ── */
+  /* ── 4. 史官：状态增量 ── */
   const tArch = performance.now()
   phaseStart('archive', `${AGENT_NAMES['archivist']}归档`)
   try {
@@ -309,6 +444,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
         title: bible.title,
         turn: state.turn,
         playerInput: input,
+        choice: branch ? { text: branch.text, kind: branch.kind } : null,
         npcs,
         check: check ?? null,
         scene: { id: sceneAfter.id, title: sceneAfter.title, objective: sceneAfter.objective },
@@ -331,7 +467,55 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   state = applyDelta(state, delta, blueprint)
   phaseDone('archive', `${AGENT_NAMES['archivist']}归档`, tArch)
 
-  /* ── 7. 伏笔官：偶尔补一条线索 ── */
+  /* ── 5. 原典校书人：这段文字还对得起原著吗 ── */
+  const tGuard = performance.now()
+  phaseStart('canon', `${AGENT_NAMES['guard']}核对原典`)
+  const guardCtx = {
+    quote: canon.excerpt,
+    mustEvents: canon.mustEvents,
+    narration,
+    names: bible.characters.map((c) => c.name),
+    places: bible.locations.map((l) => l.name),
+    fresh: freshScene,
+  }
+  let verdict: CanonVerdict = coerceCanon({}, guardCtx)
+  try {
+    const res = await askJson<Record<string, unknown>>({
+      backend,
+      agent: 'guard',
+      system: roleSystem('guard'),
+      user: JSON.stringify({
+        task: 'guard',
+        title: bible.title,
+        narration: truncate(narration, 1200),
+        mustEvents: canon.mustEvents,
+        excerpt: canon.excerpt,
+        fresh: freshScene,
+        characters: bible.characters.map((c) => ({ name: c.name, role: c.role })),
+        locations: bible.locations.map((l) => l.name),
+      }),
+      coerce: (v) => (typeof v === 'object' && v !== null ? v : null),
+      retries: 0,
+      ...(signal ? { signal } : {}),
+    })
+    traces.push(res.trace)
+    verdict = coerceCanon(res.value, guardCtx)
+  } catch (err) {
+    if (err instanceof RoleError) traces.push({ agent: 'guard', label: AGENT_NAMES['guard'], ms: 0, inputChars: 0, outputChars: 0, raw: err.message, ok: false })
+  }
+  phaseDone('canon', `${AGENT_NAMES['guard']}核对原典`, tGuard)
+  emit({ type: 'canon', canon: verdict })
+
+  // 叙事里真的演到的事件也算「复现」：面板上的 N/M 与忠实度说的是同一件事
+  const playedScene = currentScene(blueprint, state)
+  const doneIdx = coveredIndexes(narration, playedScene.mustEvents)
+  if (doneIdx.length) {
+    const merged = new Set([...(state.covered[playedScene.id] ?? []), ...doneIdx])
+    state = { ...state, covered: { ...state.covered, [playedScene.id]: Array.from(merged).sort((a, b) => a - b) } }
+    emit({ type: 'state', state })
+  }
+
+  /* ── 6. 伏笔官：偶尔补一条线索 ── */
   if (state.turn % 2 === 1 && state.foreshadow.length < 3) {
     try {
       const res = await askJson<string[]>({
@@ -354,31 +538,14 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
         ...(signal ? { signal } : {}),
       })
       traces.push(res.trace)
-      if (res.value.length) {
-        state = applyDelta(state, { foreshadowAdd: res.value }, blueprint)
-      }
+      if (res.value.length) state = applyDelta(state, { foreshadowAdd: res.value }, blueprint)
     } catch {
       /* 伏笔是加分项，失败就算了 */
     }
   }
 
-  /* ── 8. 选项与结局 ── */
-  const choices: Choice[] = []
-  const seen = new Set<string>()
-  const push = (choice: Choice) => {
-    const key = choice.text.replace(/\s+/g, '')
-    if (!key || seen.has(key)) return
-    seen.add(key)
-    choices.push(choice)
-  }
-  for (const c of exitChoices(blueprint, state)) {
-    if (choices.length >= 2) break
-    push(c)
-  }
-  for (const suggestion of decision.suggestions) {
-    if (choices.length >= 4) break
-    push({ id: `sug_${choices.length + 1}`, text: suggestion, intent: '自由' })
-  }
+  /* ── 7. 下一组选项与结局 ── */
+  const choices: Choice[] = branchChoices(blueprint, state)
   emit({ type: 'choices', choices })
 
   function buildRecord(): TurnRecord {
@@ -393,6 +560,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
       turn: state.turn,
       at: nowIso(),
       playerInput: input,
+      ...(branch ? { branchId: branch.id, branchText: branch.text } : {}),
       narration,
       npcs,
       ...(check ? { check } : {}),
@@ -401,6 +569,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
       sceneBefore,
       sceneAfter: state.sceneId,
       trace: traces,
+      canon: verdict,
       usage,
     }
   }
@@ -414,21 +583,82 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   const record = buildRecord()
   emit({ type: 'state', state })
   emit({ type: 'done', record, ...(hit ? { ending: hit.ending } : {}) })
-  return hit ? { record, state, ending: hit.ending } : { record, state }
+  return hit
+    ? { record, state, ending: hit.ending, blueprintChanged }
+    : { record, state, blueprintChanged }
+}
+
+function stubTrace(agent: AgentTrace['agent'], note: string): AgentTrace {
+  return {
+    agent,
+    label: AGENT_NAMES[agent] ?? agent,
+    ms: 0,
+    inputChars: 0,
+    outputChars: 0,
+    raw: note,
+    ok: true,
+  }
+}
+
+/** 现场写出来的场景要补齐 id、落点与出口，保证能走回去。 */
+function normalizeFreshScene(made: Scene, blueprint: Blueprint, from: Scene): Scene {
+  const ids = new Set(blueprint.scenes.map((s) => s.id))
+  let id = made.id || `scene_x${blueprint.scenes.length + 1}`
+  while (ids.has(id)) id = `${id}_x`
+  const rejoin = from.exits[0]?.to ?? null
+  const branches = made.branches.length
+    ? made.branches
+    : [
+        { id: `br_${id}_back`, text: '把这里的事记下，回到刚才那条路', intent: '回到主线', kind: 'canon' as const, to: rejoin, covers: [0] },
+      ]
+  return {
+    ...made,
+    id,
+    actId: made.actId || from.actId,
+    locationId: made.locationId || from.locationId,
+    mustEvents: made.mustEvents.length ? made.mustEvents : [`你在${from.title}之外走出了一条岔路。`],
+    exits: rejoin ? [{ to: rejoin, label: '回到刚才那条路', condition: '无' }] : [],
+    branches,
+  }
+}
+
+function fallbackScene(branch: Branch, blueprint: Blueprint, from: Scene): Scene {
+  const rejoin = from.exits[0]?.to ?? null
+  const id = `scene_x${blueprint.scenes.length + 1}`
+  return {
+    id,
+    actId: from.actId,
+    title: '没有灯的那一段',
+    locationId: from.locationId,
+    summary: `${branch.text}之后，你到了这里。这一场书里没有写，规矩却还是那些规矩。`,
+    atmosphere: from.atmosphere,
+    beats: [branch.text, '这里的事得你自己判断'],
+    participants: from.participants.slice(0, 2),
+    objective: '把这条岔路走到底，然后回到原典那条线上',
+    exits: rejoin ? [{ to: rejoin, label: '回到刚才那条路', condition: '无' }] : [],
+    mustEvents: [`你${branch.text}，这件事不在原著里。`],
+    branches: [
+      {
+        id: `br_${id}_back`,
+        text: rejoin ? '把这件事记下，回到刚才那条路上' : '把这件事记下，继续往前',
+        intent: '回到主线',
+        kind: 'canon',
+        to: rejoin,
+        effects: { stats: { insight: 1 } },
+        covers: [0],
+      },
+      { id: `br_${id}_deep`, text: '再往深处走一点', intent: '继续这条暗线', kind: 'side', to: null, covers: [0] },
+    ],
+  }
 }
 
 /** 叙事者失败时的兜底：仍然给玩家一段能读的、有信息量的文字。 */
-function fallbackNarration(
-  scene: ReturnType<typeof currentScene>,
-  npcs: NpcLine[],
-  check: TurnRecord['check'] | undefined,
-  decision: DirectorOut,
-): string {
+function fallbackNarration(scene: Scene, npcs: NpcLine[], check: TurnRecord['check'] | undefined, branch?: Branch): string {
   const parts: string[] = []
   parts.push(`${scene.title}。${scene.summary}`)
-  if (decision.intent) parts.push(`你选择了${decision.intent}，空气里的${scene.atmosphere}更明显了些。`)
+  if (branch) parts.push(`你选了「${branch.text}」——${branch.intent}。`)
+  if (scene.mustEvents[0]) parts.push(scene.mustEvents[0])
   for (const npc of npcs) parts.push(`${npc.name}${npc.action ? `${npc.action}，` : ''}${npc.line}`)
-  if (check) parts.push(check.success ? `这一下你撑住了（${check.label} ${check.roll}+${check.total - check.roll} vs ${check.dc}）。` : `你差了一口气（${check.label} ${check.roll}+${check.total - check.roll} vs ${check.dc}）。`)
-  if (decision.stakes) parts.push(decision.stakes)
+  if (check) parts.push(check.success ? '这一下你撑住了。' : '你差了一口气，代价这就来了。')
   return parts.join('\n\n')
 }

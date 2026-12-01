@@ -8,6 +8,8 @@
 
 import type {
   Blueprint,
+  Branch,
+  BranchRequirement,
   Character,
   CheckOutcome,
   Choice,
@@ -59,6 +61,7 @@ export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
     agenda,
     foreshadow: [],
     visitedScenes: opening ? [opening.id] : [],
+    covered: {},
   }
 }
 
@@ -99,6 +102,44 @@ export function exitChoices(blueprint: Blueprint, state: GameState): Choice[] {
       intent: '移动',
     }
   })
+}
+
+/* ─────────────────────────── 分支 ─────────────────────────── */
+
+/** 条件是否满足；不满足时返回一句给玩家看的理由。 */
+export function requirementGap(state: GameState, req: BranchRequirement | undefined): string | null {
+  if (!req) return null
+  if (req.stat && req.min !== undefined) {
+    const value = state.stats[req.stat] ?? 0
+    if (value < req.min) return `${statLabel(req.stat)}不足 ${req.min}（你现在 ${value}）`
+  }
+  if (req.flag && !state.flags[req.flag]) return '你还没有拿到那个把柄'
+  if (req.item && !state.inventory.some((i) => i.itemId === req.item)) return '你身上没有那样东西'
+  if (req.visited && !state.visitedScenes.includes(req.visited)) return '你还没去过那个地方'
+  return null
+}
+
+/** 当前场景的选项，附带可用性与检定信息。 */
+export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] {
+  const here = currentScene(blueprint, state)
+  return (here.branches ?? []).slice(0, 6).map((b) => {
+    const gap = requirementGap(state, b.requires)
+    return {
+      id: b.id,
+      text: b.text,
+      intent: b.intent,
+      kind: b.kind,
+      locked: Boolean(gap),
+      ...(gap ? { hint: b.hint || gap } : b.hint ? { hint: b.hint } : {}),
+      ...(b.check ? { check: { stat: b.check.stat, label: statLabel(b.check.stat), dc: b.check.dc } } : {}),
+      ...(b.to === null ? { fresh: true } : {}),
+    }
+  })
+}
+
+export function findBranch(blueprint: Blueprint, state: GameState, branchId: string): Branch | undefined {
+  const here = currentScene(blueprint, state)
+  return (here.branches ?? []).find((b) => b.id === branchId)
 }
 
 export interface RollOptions {

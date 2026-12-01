@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentTrace,
   Blueprint,
+  CanonVerdict,
   CheckOutcome,
   Choice,
   Ending,
@@ -13,7 +14,15 @@ import type {
   TurnRecord,
   WorldBible,
 } from '../../shared/types.ts'
-import { AGENT_NAMES, DEFAULT_CLOCKS, DEFAULT_STATS, ENDING_LABELS, ITEM_KIND_LABELS, ROLE_LABELS } from '../../shared/types.ts'
+import {
+  AGENT_NAMES,
+  BRANCH_KIND_LABELS,
+  DEFAULT_CLOCKS,
+  DEFAULT_STATS,
+  ENDING_LABELS,
+  ITEM_KIND_LABELS,
+  ROLE_LABELS,
+} from '../../shared/types.ts'
 import { getJson, postJson, sseStream } from './api.ts'
 import { Avatar, Empty, Meter } from './ui.tsx'
 
@@ -40,13 +49,14 @@ interface Phase {
 }
 
 interface Live {
-  input: string
+  choiceText: string
   narration: string
   npcs: NpcLine[]
   check?: CheckOutcome
+  canon?: CanonVerdict
   traces: AgentTrace[]
   phases: Phase[]
-  scene?: { sceneId: string; title: string; locationId: string; actId: string }
+  scene?: { sceneId: string; title: string; locationId: string; actId: string; fresh?: boolean }
   choices: Choice[]
 }
 
@@ -89,19 +99,22 @@ export default function Game({ projectId, onBack }: Props) {
     setTurns(s.turns)
   }, [])
 
-  const startNew = useCallback(
-    async (raw?: WorldBible | null, plan?: Blueprint | null) => {
-      void raw
-      void plan
-      const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`)
-      applySession(res.session)
-      setOpening(res.opening)
-      setEnding(null)
-      setLive(null)
-      setInput('')
-    },
-    [projectId, applySession],
-  )
+  const reloadBlueprint = useCallback(async () => {
+    const data = await getJson<{ project: ProjectMeta; bible: WorldBible | null; blueprint: Blueprint | null }>(
+      `/api/projects/${projectId}`,
+    )
+    if (data.blueprint) setBlueprint(data.blueprint)
+    setMeta(data.project)
+  }, [projectId])
+
+  const startNew = useCallback(async () => {
+    const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`)
+    applySession(res.session)
+    setOpening(res.opening)
+    setEnding(null)
+    setLive(null)
+    setInput('')
+  }, [projectId, applySession])
 
   useEffect(() => {
     let alive = true
@@ -127,7 +140,7 @@ export default function Game({ projectId, onBack }: Props) {
           applySession(res.session)
           setOpening(null)
         } else {
-          await startNew(data.bible, data.blueprint)
+          await startNew()
         }
         setLoading(false)
       } catch (err) {
@@ -146,15 +159,17 @@ export default function Game({ projectId, onBack }: Props) {
     if (el && stick.current) el.scrollTop = el.scrollHeight
   }, [turns.length, live?.narration, live?.npcs.length, live?.check, ending])
 
+  /** 走一个回合。有了选择就带上 choiceId，没有就是玩家自己写的动作。 */
   const play = useCallback(
-    async (text: string) => {
-      const content = text.trim()
-      if (!content || busy || !session || game?.endingId) return
+    async (choice?: Choice) => {
+      const text = (choice?.text ?? input).trim()
+      if (!text || busy || !session || game?.endingId) return
+      if (choice?.locked) return
       setBusy(true)
       setInput('')
       setError('')
       stick.current = true
-      const base: Live = { input: content, narration: '', npcs: [], traces: [], phases: [], choices: [] }
+      const base: Live = { choiceText: text, narration: '', npcs: [], traces: [], phases: [], choices: [] }
       liveRef.current = base
       setLive({ ...base })
 
@@ -162,7 +177,7 @@ export default function Game({ projectId, onBack }: Props) {
         const stream = sseStream(`/api/projects/${projectId}/sessions/${session.id}/turn`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ input: content }),
+          body: JSON.stringify(choice ? { choiceId: choice.id, input: text } : { input: text }),
         })
         for await (const raw of stream) {
           const ev = raw as unknown as TurnEvent
@@ -188,8 +203,11 @@ export default function Game({ projectId, onBack }: Props) {
             case 'check':
               cur.check = ev.check
               break
+            case 'canon':
+              cur.canon = ev.canon
+              break
             case 'scene':
-              cur.scene = { sceneId: ev.sceneId, title: ev.title, locationId: ev.locationId, actId: ev.actId }
+              cur.scene = { sceneId: ev.sceneId, title: ev.title, locationId: ev.locationId, actId: ev.actId, fresh: ev.fresh }
               break
             case 'state':
               setGame(ev.state)
@@ -221,9 +239,11 @@ export default function Game({ projectId, onBack }: Props) {
         liveRef.current = null
         setLive(null)
         setBusy(false)
+        // 走了「原著没写到这里」的岔路，场景表会多一场，需要刷新蓝图
+        void reloadBlueprint().catch(() => {})
       }
     },
-    [busy, session, game?.endingId, projectId, applySession],
+    [busy, session, game?.endingId, projectId, applySession, input, reloadBlueprint],
   )
 
   const sceneOf = useCallback(
@@ -239,12 +259,28 @@ export default function Game({ projectId, onBack }: Props) {
   const act = blueprint?.acts.find((a) => a.id === (live?.scene?.actId ?? game?.actId))
 
   const playerCharacter = useMemo(() => bible?.characters.find((c) => c.role === 'player'), [bible])
-  const hueOf = useCallback(
-    (id: string) => bible?.characters.find((c) => c.id === id)?.hue ?? 40,
-    [bible],
-  )
+  const hueOf = useCallback((id: string) => bible?.characters.find((c) => c.id === id)?.hue ?? 40, [bible])
 
-  const choices: Choice[] = live?.choices.length ? live.choices : (turns[turns.length - 1]?.choices ?? [])
+  const ended = Boolean(game?.endingId) || Boolean(ending)
+  const choices: Choice[] = live?.choices.length ? live.choices : (turns[turns.length - 1]?.choices ?? opening?.choices ?? [])
+
+  /* 数字键选选项：AVG 里最自然的手感 */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (busy || ended || e.metaKey || e.ctrlKey || e.altKey) return
+      const el = document.activeElement
+      const typing = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+      if (typing && e.key !== 'Escape') return
+      const n = Number(e.key)
+      if (!n || n < 1 || n > choices.length) return
+      const pick = choices[n - 1]
+      if (!pick || pick.locked) return
+      e.preventDefault()
+      void play(pick)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, ended, choices, play])
 
   if (loading) {
     return (
@@ -269,10 +305,11 @@ export default function Game({ projectId, onBack }: Props) {
     )
   }
 
-  const ended = Boolean(game?.endingId) || Boolean(ending)
   const statsDefs = blueprint?.systems.stats ?? []
   const clockDefs = blueprint?.systems.clocks ?? []
   const relations = game ? Object.entries(game.relations).filter(([, v]) => v !== 0) : []
+  const covered = game && scene ? (game.covered[scene.id] ?? []) : []
+  const lastCanon = live?.canon ?? turns[turns.length - 1]?.canon
 
   return (
     <div className="table">
@@ -285,8 +322,46 @@ export default function Game({ projectId, onBack }: Props) {
             </div>
             <h3>{scene?.title ?? '尚未开场'}</h3>
             {scene?.objective ? <div className="obj">目标：{scene.objective}</div> : null}
-            {scene?.atmosphere ? <div className="obj" style={{ borderTop: 0, paddingTop: 4 }}>{scene.atmosphere}</div> : null}
+            {scene?.atmosphere ? (
+              <div className="obj" style={{ borderTop: 0, paddingTop: 4 }}>
+                {scene.atmosphere}
+              </div>
+            ) : null}
           </div>
+
+          {scene?.sourceRef || scene?.mustEvents.length ? (
+            <div>
+              <h4 className="panel-title">原典</h4>
+              <div className="canon-card">
+                {scene?.sourceRef ? (
+                  <div className="canon-src">
+                    {scene.sourceRef.chapter ? `第 ${scene.sourceRef.chapter} 章` : ''}
+                    {scene.sourceRef.title ? ` · ${scene.sourceRef.title}` : ''}
+                  </div>
+                ) : (
+                  <div className="canon-src">原著未写</div>
+                )}
+                {scene?.sourceRef?.excerpt ? <blockquote>{scene.sourceRef.excerpt}</blockquote> : null}
+                {scene?.sourceRef ? (
+                  <>
+                    <ul className="canon-events">
+                      {scene.mustEvents.map((e, i) => (
+                        <li key={i} className={covered.includes(i) ? 'done' : ''}>
+                          <span className="tick">{covered.includes(i) ? '✓' : '○'}</span>
+                          {e}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="canon-foot">
+                      已复现 {covered.length} / {scene.mustEvents.length} 件原著事件
+                    </div>
+                  </>
+                ) : (
+                  <div className="canon-foot">这一场是场景铸形师现场补出来的岔路，原书里没有。</div>
+                )}
+              </div>
+            </div>
+          ) : null}
 
           {playerCharacter ? (
             <div>
@@ -426,17 +501,8 @@ export default function Game({ projectId, onBack }: Props) {
                   <p>{opening.situation}</p>
                   <p style={{ color: 'var(--gold)' }}>{opening.hook}</p>
                 </div>
-                {!turns.length && opening.choices?.length ? (
-                  <div className="choices" style={{ marginTop: 4 }}>
-                    {opening.choices.map((c) => (
-                      <button key={c.id} className="choice" onClick={() => void play(c.text)} disabled={busy || ended}>
-                        {c.text}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
                 <div className="faint" style={{ fontSize: 12, marginTop: 14, fontStyle: 'italic' }}>
-                  写下你要做的事——或者从上面挑一个。
+                  挑一个方向——也可以自己写一句话。
                 </div>
               </div>
             ) : null}
@@ -458,12 +524,13 @@ export default function Game({ projectId, onBack }: Props) {
                     <span className="spacer" />
                     <span>{hour(t.at)}</span>
                   </div>
-                  <div className="action-echo">
-                    <b>{t.playerInput}</b>
+                  <div className={`action-echo ${t.branchId ? 'pick' : ''}`}>
+                    <b>{t.branchText ?? t.playerInput}</b>
                   </div>
                   {t.check ? <CheckBlock check={t.check} /> : null}
                   <Narration text={t.narration} />
                   <NpcLines lines={t.npcs} hueOf={hueOf} />
+                  {t.canon ? <CanonLine canon={t.canon} /> : null}
                 </div>
               )
             })}
@@ -473,7 +540,10 @@ export default function Game({ projectId, onBack }: Props) {
                 {live.scene ? (
                   <div className="scene-banner">
                     <span className="line" />
-                    <span className="label">{live.scene.title}</span>
+                    <span className="label">
+                      {live.scene.title}
+                      {live.scene.fresh ? <em className="fresh-tag">原著未写</em> : null}
+                    </span>
                     <span className="line" />
                   </div>
                 ) : null}
@@ -482,8 +552,8 @@ export default function Game({ projectId, onBack }: Props) {
                   <span className="spacer" />
                   <span>正在演绎</span>
                 </div>
-                <div className="action-echo">
-                  <b>{live.input}</b>
+                <div className="action-echo pick">
+                  <b>{live.choiceText}</b>
                 </div>
                 {live.check ? <CheckBlock check={live.check} /> : null}
                 {live.narration ? <Narration text={live.narration} streaming /> : null}
@@ -491,7 +561,7 @@ export default function Game({ projectId, onBack }: Props) {
                 {!live.narration && !live.npcs.length ? (
                   <div className="thinking">
                     <span className="spinner" />
-                    {live.phases.filter((p) => p.status === 'done').slice(-1)[0]?.label ?? '司命正在判断你的意图'}…
+                    {live.phases.filter((p) => p.status === 'done').slice(-1)[0]?.label ?? '正在按原著推进'}
                   </div>
                 ) : null}
               </div>
@@ -519,10 +589,27 @@ export default function Game({ projectId, onBack }: Props) {
               </div>
             ) : null}
             {!ended && choices.length ? (
-              <div className="choices">
-                {choices.map((c) => (
-                  <button key={c.id} className="choice" onClick={() => void play(c.text)} disabled={busy}>
-                    {c.text}
+              <div className="choice-list">
+                {choices.map((c, i) => (
+                  <button
+                    key={c.id}
+                    className={`choice-row ${c.locked ? 'locked' : ''} ${c.kind === 'secret' ? 'secret' : ''}`}
+                    onClick={() => void play(c)}
+                    disabled={busy || c.locked}
+                    title={c.locked ? (c.hint ?? '还走不通') : c.intent}
+                  >
+                    <span className="num">{i + 1}</span>
+                    <span className="txt">{c.text}</span>
+                    <span className="tags">
+                      {c.kind ? <em className={`kind ${c.kind}`}>{BRANCH_KIND_LABELS[c.kind] ?? c.kind}</em> : null}
+                      {c.fresh ? <em className="kind fresh">原典未写</em> : null}
+                      {c.check ? (
+                        <em className="kind check">
+                          {c.check.label} · DC{c.check.dc}
+                        </em>
+                      ) : null}
+                      {c.locked && c.hint ? <em className="kind lock">{c.hint}</em> : null}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -532,26 +619,27 @@ export default function Game({ projectId, onBack }: Props) {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={busy || ended}
-                placeholder={ended ? '故事已经结束。' : busy ? '正在演绎…' : '你要做什么？（例如：我推开观星台的门，把灯举过头顶）'}
+                placeholder={ended ? '故事已经结束。' : busy ? '正在按原著推进…' : '也可以自己写一句话（例如：把灯举过头顶）'}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault()
-                    void play(input)
+                    void play()
                   }
                 }}
               />
-              <button className="send" onClick={() => void play(input)} disabled={busy || ended || !input.trim()} title="发送（Enter）">
+              <button className="send" onClick={() => void play()} disabled={busy || ended || !input.trim()} title="发送（Enter）">
                 {busy ? <span className="spinner" /> : '→'}
               </button>
             </div>
             <div className="composer-hint">
               <span>
-                <kbd>Enter</kbd> 发送
+                <kbd>1</kbd>–<kbd>{Math.min(choices.length || 4, 9)}</kbd> 选项
               </span>
               <span>
-                <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+                <kbd>Enter</kbd> 发送
               </span>
               <span style={{ flex: 1 }} />
+              {lastCanon ? <span>忠实度 {lastCanon.fidelity}</span> : null}
               {game ? <span>回合 {game.turn} / 60</span> : null}
             </div>
           </div>
@@ -566,7 +654,11 @@ export default function Game({ projectId, onBack }: Props) {
             {live && live.phases.length ? (
               <div className="steps" style={{ padding: 0 }}>
                 {live.phases.map((p) => (
-                  <div key={p.phase} className={`step ${p.status === 'done' ? 'done' : 'running'}`} style={{ gridTemplateColumns: '20px 1fr auto', padding: '7px 4px' }}>
+                  <div
+                    key={p.phase}
+                    className={`step ${p.status === 'done' ? 'done' : 'running'}`}
+                    style={{ gridTemplateColumns: '20px 1fr auto', padding: '7px 4px' }}
+                  >
                     <span className="mark" style={{ width: 18, height: 18 }}>
                       {p.status === 'done' ? '✓' : '·'}
                     </span>
@@ -577,7 +669,7 @@ export default function Game({ projectId, onBack }: Props) {
               </div>
             ) : (
               <div className="faint" style={{ fontSize: 12 }}>
-                写下动作后，这里会依次亮起司命、演员、叙事者与史官。
+                选一个选项后，这里会依次亮起司命、演员、叙事者、史官与原典校书人。
               </div>
             )}
           </div>
@@ -674,6 +766,17 @@ function Narration({ text, streaming }: { text: string; streaming?: boolean }) {
   )
 }
 
+function CanonLine({ canon }: { canon: CanonVerdict }) {
+  return (
+    <div className={`canon-line ${canon.ok ? 'ok' : 'no'}`}>
+      <span className="who">{AGENT_NAMES['guard']}</span>
+      <span className="score">忠实度 {canon.fidelity}</span>
+      {canon.note ? <span className="note">{canon.note}</span> : null}
+      {canon.issues.length ? <span className="issues">{canon.issues.join('；')}</span> : null}
+    </div>
+  )
+}
+
 function NpcLines({ lines, hueOf }: { lines: NpcLine[]; hueOf: (id: string) => number }) {
   if (!lines.length) return null
   return (
@@ -717,6 +820,15 @@ function summarizeTrace(tr: AgentTrace): string {
     if (check) bits.push(`检定 ${String(check['stat'] ?? '')} DC${String(check['dc'] ?? '')}`)
     return bits.join(' · ')
   }
+  if (tr.agent === 'scenesmith') {
+    const inner = v['scene'] as Record<string, unknown> | undefined
+    const title = inner ? String(inner['title'] ?? '') : String(v['title'] ?? '')
+    return title ? `补写了一场「${title}」` : '补写了一场岔路'
+  }
+  if (tr.agent === 'guard') {
+    const ok = v['ok'] === true
+    return `忠实度 ${String(v['fidelity'] ?? '—')} · ${ok ? '对得上原典' : '有出入'}`
+  }
   if (tr.agent === 'actor') {
     const line = String(v['line'] ?? '').replace(/^[「“"『']|[」”"』']$/g, '')
     return line ? `${String(v['name'] ?? '')}：${line.slice(0, 36)}` : '（沉默）'
@@ -728,7 +840,6 @@ function summarizeTrace(tr: AgentTrace): string {
     const clocks = (v['clocks'] ?? {}) as Record<string, number>
     for (const [k, n] of Object.entries(clocks)) bits.push(`${CLOCK_LABEL[k] ?? k} ${n > 0 ? '+' : ''}${n}`)
     if (v['sceneId']) bits.push(`转场 ${String(v['sceneId'])}`)
-    if (Array.isArray(v['flags'])) bits.push(`${(v['flags'] as unknown[]).length} 个标记`)
     return bits.length ? bits.join(' · ') : '无变化'
   }
   if (tr.agent === 'foreseer') {

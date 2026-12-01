@@ -49,22 +49,23 @@ await playBtn.waitFor({ timeout: 120000 })
 await shot('compile-done')
 
 await playBtn.click()
-await page.locator('textarea').first().waitFor()
+await page.locator('.choice-row').first().waitFor()
 await shot('game-opening')
 
-const box = page.locator('textarea').first()
-await box.fill('我推开观星台的门，把灯举过头顶')
-await page.keyboard.press('Enter')
+// 第一回合：点第一条分支（原典），看它怎么把书里的事件演出来
+await page.locator('.choice-row').first().click()
 await page.waitForTimeout(450)
 await page.screenshot({ path: `${out}/${String(++n).padStart(2, '0')}-game-streaming.png` })
 console.log(`📷 ${String(n).padStart(2, '0')}-game-streaming.png`)
 await page.waitForTimeout(2600)
 await shot('game-turn-done')
 
-await box.fill('我问徐婆婆：那道钟声是谁敲的？')
-await page.keyboard.press('Enter')
+// 第二回合：挑一条原著没写过的岔路，现场长出一场戏
+const freshRow = page.locator('.choice-row').filter({ has: page.locator('.kind.fresh') }).first()
+const target = (await freshRow.count()) ? freshRow : page.locator('.choice-row').first()
+await target.click()
 await page.waitForTimeout(3200)
-await shot('game-second-turn')
+await shot('game-branch-fresh')
 
 await page.mouse.wheel(0, 500)
 await shot('game-scrolled')

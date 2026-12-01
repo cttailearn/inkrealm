@@ -165,6 +165,41 @@ export interface SceneCheck {
   failure: string
 }
 
+/** 一个选项的开启条件；全部满足才可选。 */
+export interface BranchRequirement {
+  /** 属性键（系统键，如 insight） */
+  stat?: string
+  min?: number
+  flag?: string
+  item?: string
+  visited?: string
+}
+
+/**
+ * 分支选项。to 为 null 表示「待展开」——第一次被选中时由场景铸形师现场写出一场，
+ * 写进蓝图并落盘，之后再选就走同一场。
+ */
+export interface Branch {
+  id: string
+  text: string
+  intent: string
+  kind: 'canon' | 'side' | 'secret' | 'leave'
+  to: string | null
+  requires?: BranchRequirement
+  check?: { stat: string; dc: number }
+  effects?: StateDelta
+  failEffects?: StateDelta
+  /** 这个选项复现了原典里的第几件事（mustEvents 下标） */
+  covers?: number[]
+  hint?: string
+}
+
+export interface SourceRef {
+  chapter: number
+  title: string
+  excerpt: string
+}
+
 export interface Scene {
   id: string
   actId: string
@@ -177,6 +212,12 @@ export interface Scene {
   objective: string
   exits: SceneExit[]
   check?: SceneCheck
+  /** 原典里这一场必须发生的事（按顺序） */
+  mustEvents: string[]
+  /** 原文出处：第几章、章名、原句 */
+  sourceRef?: SourceRef
+  /** AVG 选项 */
+  branches: Branch[]
 }
 
 export interface Act {
@@ -199,6 +240,14 @@ export interface Choice {
   id: string
   text: string
   intent: string
+  /** 选项性质：原典 / 岔路 / 隐秘 / 收束 */
+  kind?: Branch['kind']
+  /** 条件不满足时置 true，前端灰显 */
+  locked?: boolean
+  hint?: string
+  check?: { stat: string; label: string; dc: number }
+  /** null 表示选了才会现场生成一段新剧情 */
+  fresh?: boolean
 }
 
 export interface Blueprint {
@@ -258,6 +307,8 @@ export interface GameState {
   agenda: string[]
   foreshadow: string[]
   visitedScenes: string[]
+  /** 每一场复现了原典里的哪几件事 */
+  covered: Record<string, number[]>
   endingId?: string
 }
 
@@ -277,6 +328,17 @@ export interface CheckOutcome {
   total: number
   success: boolean
   note: string
+}
+
+/** 原典校书人的判定：这段叙事是否还对得起原著。 */
+export interface CanonVerdict {
+  ok: boolean
+  /** 0–100，与原典的贴合度 */
+  fidelity: number
+  note: string
+  /** 这一场的原文句子 */
+  quote: string
+  issues: string[]
 }
 
 export interface StateDelta {
@@ -314,10 +376,12 @@ export type AgentKey =
   | 'cartographer'
   | 'levelwright'
   | 'arbiter'
+  | 'scenesmith'
   | 'director'
   | 'actor'
   | 'narrator'
   | 'archivist'
+  | 'guard'
   | 'foreseer'
 
 
@@ -326,6 +390,9 @@ export interface TurnRecord {
   turn: number
   at: string
   playerInput: string
+  /** 这一回合点了哪个分支 */
+  branchId?: string
+  branchText?: string
   narration: string
   npcs: NpcLine[]
   check?: CheckOutcome
@@ -334,6 +401,7 @@ export interface TurnRecord {
   sceneBefore: string
   sceneAfter: string
   trace: AgentTrace[]
+  canon?: CanonVerdict
   usage: { input: number; output: number; ms: number; model: string }
 }
 
@@ -394,9 +462,10 @@ export type TurnEvent =
   | { type: 'npc'; npc: NpcLine }
   | { type: 'token'; text: string }
   | { type: 'check'; check: CheckOutcome }
-  | { type: 'scene'; sceneId: string; title: string; locationId: string; actId: string }
+  | { type: 'scene'; sceneId: string; title: string; locationId: string; actId: string; fresh?: boolean }
   | { type: 'state'; state: GameState }
   | { type: 'choices'; choices: Choice[] }
+  | { type: 'canon'; canon: CanonVerdict }
   | { type: 'done'; record: TurnRecord; ending?: Ending }
   | { type: 'error'; message: string }
 
@@ -422,11 +491,20 @@ export const AGENT_NAMES: Record<string, string> = {
   cartographer: '情节测绘师',
   levelwright: '关卡设计师',
   arbiter: '因果校验官',
+  scenesmith: '场景铸形师',
   director: '司命',
   actor: '角色演员',
   narrator: '叙事者',
   archivist: '史官',
+  guard: '原典校书人',
   foreseer: '伏笔官',
+}
+
+export const BRANCH_KIND_LABELS: Record<Branch['kind'], string> = {
+  canon: '原典',
+  side: '岔路',
+  secret: '隐秘',
+  leave: '收束',
 }
 
 export const DEFAULT_STATS: StatDef[] = [
