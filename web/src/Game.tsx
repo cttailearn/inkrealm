@@ -556,7 +556,11 @@ export default function Game({ projectId, onBack }: Props) {
               </div>
               <div className="muted small">
                 {meta?.title} · {session?.turns.length ?? 0} 回合
-                {meta?.adaptation ? ' · 按你提出的要求改过原文' : ' · 正文即原文'}
+                {meta?.adaptation
+                  ? meta.adaptationApplied
+                    ? ` · 按你的要求改过原文 ${meta.adaptationApplied} 处`
+                    : ' · 提了改编要求，但改动没能落地（正文仍是原文）'
+                  : ' · 正文即原文'}
               </div>
               <div className="row2" style={{ marginTop: 10 }}>
                 <button type="button" className="btn ghost small" onClick={() => void startNew()}>

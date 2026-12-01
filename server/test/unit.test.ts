@@ -7,6 +7,7 @@ import { analyzeNovel } from '../src/llm/local/analyze.ts'
 import { generateLocal } from '../src/llm/local/engine.ts'
 import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
 import { attachPassages } from '../src/pipeline/passage.ts'
+import { applyEdits, coerceEdits } from '../src/pipeline/adapt.ts'
 import { playTurn, PlayError } from '../src/game/play.ts'
 import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
 
@@ -393,4 +394,38 @@ test('playTurn：走不通的选项给出可读错误，而不是把存档写坏
     (err: unknown) => err instanceof PlayError && /不在当前场景/.test((err as Error).message),
   )
   assert.equal(session.turns.length, 0)
+})
+
+test('coerceEdits：只认能落到具体场景的改写对', () => {
+  const edits = coerceEdits({
+    edits: [
+      { sceneId: 's1', from: '钟响了十七下', to: '钟声响过十七下' },
+      { sceneId: '', from: '雾', to: '霞' },
+      { sceneId: 's1', from: '同', to: '同' },
+      { sceneId: 's1', from: '短', to: '长' },
+      { sceneId: 's2', from: '船已经离岸', to: '船已经解缆' },
+    ],
+  })
+  assert.equal(edits?.length, 2)
+  assert.equal(edits?.[0]!.to, '钟声响过十七下')
+  assert.equal(edits?.[1]!.sceneId, 's2')
+  assert.equal(coerceEdits({ edits: 'nope' })?.length, 0)
+})
+
+test('applyEdits：只在原文里做逐字替换，没被提到的段落一个标点都不动', () => {
+  const { blueprint } = tinyWorld()
+  const before = blueprint.scenes[0]!.passage.slice()
+  const res = applyEdits(blueprint as never, [
+    { sceneId: 's1', from: '徐婆婆', to: '周姨' },
+    { sceneId: 's1', from: '原文里没有这句话', to: '随便' },
+    { sceneId: 's9', from: '钟', to: '鼓' },
+  ])
+  assert.equal(res.applied, 1)
+  assert.equal(res.rejected, 2)
+  assert.equal(res.scenes, 1)
+  assert.equal(blueprint.scenes[0]!.passage[0], before[0])
+  assert.match(blueprint.scenes[0]!.passage[1]!, /周姨/)
+  assert.doesNotMatch(blueprint.scenes[0]!.passage[1]!, /徐婆婆/)
+  /* 第二个场景完全没被提到：逐字不变 */
+  assert.deepEqual(blueprint.scenes[1]!.passage, ['船已经离岸。缆绳还在水里晃，晃出一个很轻的圈。'])
 })

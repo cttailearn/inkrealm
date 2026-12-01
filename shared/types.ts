@@ -32,6 +32,8 @@ export interface ProjectMeta {
   hasSave: boolean
   /** 用户提出的改编要求；为空表示一字不改地照原文生成 */
   adaptation?: string
+  /** 实际在原文里改动了几处（0 表示提了要求但没能落地） */
+  adaptationApplied?: number
   error?: string
 }
 

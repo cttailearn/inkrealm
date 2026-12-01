@@ -131,7 +131,7 @@ shared/types.ts  前后端共享契约
 ## 命令
 
 ```bash
-pnpm test        # 24 项单测（JSON 修复、切章、分析、编译校验、原文装订、回合结算）
+pnpm test        # 26 项单测（JSON 修复、切章、分析、编译校验、原文装订、就地改编、回合结算）
 pnpm typecheck   # 服务端 + 前端全量类型检查
 pnpm e2e         # 端到端：建档 → 编译 → 校验「正文即原文」→ 四回合游玩 → 回读存档
 pnpm shots       # Playwright 截图到 _screens/（需本机已装 chromium）

@@ -41,6 +41,39 @@ export interface AdaptResult {
 }
 
 /**
+ * 把替换对真正落到段落上：每个 from 只命中一次，命中不上的计入驳回。
+ *
+ * 这个函数是「在原文中修改」的实际执行者，所以它自己不做任何猜测——
+ * 找不到逐字的 from，就什么都不改。
+ */
+export function applyEdits(blueprint: Blueprint, edits: EditPair[]): { applied: number; rejected: number; scenes: number } {
+  const byId = new Map(blueprint.scenes.map((s) => [s.id, s]))
+  let applied = 0
+  let rejected = 0
+  const touched = new Set<string>()
+  for (const edit of edits) {
+    const target = byId.get(edit.sceneId)
+    if (!target) {
+      rejected++
+      continue
+    }
+    let hit = false
+    target.passage = target.passage.map((para) => {
+      if (hit || !para.includes(edit.from)) return para
+      hit = true
+      return para.replace(edit.from, edit.to)
+    })
+    if (hit) {
+      applied++
+      touched.add(target.id)
+    } else {
+      rejected++
+    }
+  }
+  return { applied, rejected, scenes: touched.size }
+}
+
+/**
  * 按用户的要求就地改写原文。返回实际生效的条数，便于编译日志里说清楚改了多少。
  */
 export async function adaptPassages(options: {
@@ -62,31 +95,18 @@ export async function adaptPassages(options: {
     ...(signal ? { signal } : {}),
   })
 
-  const byId = new Map(blueprint.scenes.map((s) => [s.id, s]))
-  let applied = 0
-  let rejected = 0
-  for (const edit of res.value) {
-    const target = byId.get(edit.sceneId)
-    if (!target) {
-      rejected++
-      continue
-    }
-    let hit = false
-    target.passage = target.passage.map((para) => {
-      if (hit || !para.includes(edit.from)) return para
-      hit = true
-      return para.replace(edit.from, edit.to)
-    })
-    if (hit) applied++
-    else rejected++
-  }
+  const { applied, rejected, scenes: touched } = applyEdits(blueprint, res.value)
+
+  const localHint = backend.local
+    ? '本地编译引擎不改写正文——要真正落地改编要求，请在「模型设置」里接入一个真实模型后重新编译。'
+    : '没有可以就地改动的句子，正文保持原样。'
 
   return {
     applied,
     rejected,
-    scenes: blueprint.scenes.length,
+    scenes: touched,
     note: applied
       ? `按你的要求改了 ${applied} 处原文${rejected ? `，另有 ${rejected} 处对不上原文被驳回` : ''}`
-      : '没有可以就地改动的句子，正文保持原样',
+      : localHint,
   }
 }

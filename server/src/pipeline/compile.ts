@@ -306,15 +306,21 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
   /* ── 7b. 改编（只有玩家提了要求才动原文） ── */
   const adaptation = (meta.adaptation ?? '').trim()
-  await step('adapt', 'adapter', async () => {
+  const adaptRes = await step('adapt', 'adapter', async () => {
     if (!adaptation) {
       log('adapter', 'info', '没有提出改编要求，正文保持原文原样，一个字都没有动')
       return { applied: 0, rejected: 0, scenes: 0, note: '未改编' }
     }
     const res = await adaptPassages({ blueprint, adaptation, backend, ...(signal ? { signal } : {}) })
-    const level2 = res.applied ? 'info' : 'warn'
-    log('adapter', level2, `按你的要求就地改了 ${res.applied} 处（涉及 ${res.scenes} 场）${res.rejected ? `，另有 ${res.rejected} 处没在原文里找到，已跳过` : ''}`)
-    if (res.note) log('adapter', 'info', res.note)
+    if (res.applied) {
+      log(
+        'adapter',
+        'info',
+        `按你的要求就地改了 ${res.applied} 处（涉及 ${res.scenes} 场）${res.rejected ? `，另有 ${res.rejected} 处没在原文里找到，已跳过` : ''}`,
+      )
+    } else {
+      log('adapter', 'warn', `没能落地改编要求：${res.note}`)
+    }
     artifact('adapt', blueprint.scenes.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
     return res
   })
@@ -389,6 +395,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
         turns: 0,
       },
       hasSave: false,
+      ...(adaptation ? { adaptation, adaptationApplied: adaptRes.applied } : {}),
     }
     writeMeta(done)
     log('compiler', 'artifact', `蓝图已落盘：${blueprint.scenes.length} 场，${blueprint.endings.length} 结局`)
