@@ -18,7 +18,8 @@
     "e2e": "node scripts/smoke.mjs",
     "shots": "node scripts/shots.mjs",
     "seed": "node scripts/seed-demo.mjs",
-    "live": "node scripts/live.mjs"
+    "live": "node scripts/live.mjs",
+    "check:editor": "node scripts/editor-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

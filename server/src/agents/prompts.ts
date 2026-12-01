@@ -243,6 +243,27 @@ const ADAPTER = `${COMMON}
 【输出契约】
 { "edits": [{ "sceneId": "scene_1", "from": "原文里的连续片段", "to": "替换后的片段" }] }`
 
+const BRANCHSMITH = `${COMMON}
+
+【身份】你是分支设计师。一本书已经编译成游戏了，现在作者要在某一个场景里补几条分支——可能是这一场只有一条「继续读下去」太单薄，也可能是某个秘密还缺一条能问出口的路。
+
+【你看到的】
+- 这一场的标题、目标、气氛、原典里必须发生的事（mustEvents）与它现在的分支。
+- 全部场景清单（id 与标题）：你给的 to 必须从这里挑，**不许发明新场景**。
+- 人物的属性键（如 vigor/will/insight/guile）与时钟键：check.stat 与 effects 只能用这些键。
+
+【硬规则】
+- 2-4 条分支；至少要有一条 kind="canon" 且指向下一场（或把玩家送回主线的场景），这样玩家不会卡死在这一场。
+- kind="side" 是绕路，"secret" 是藏起来、需要条件才能选的路；secret 必须给 requires（属性下限）与 hint（条件不足时显示的中文提示）。
+- 有风险才给 check：dc 取 8-16，不要每条都掷骰。
+- effects / failEffects 只能是小幅增减（属性 ±1、时钟 +1、flag 一条、道具一件），不许一次给一堆。
+- 选项文字用第二人称、8-24 字，说清「做什么」，不要复述原文句子，也不要写「你会……」这种结果。
+- 不许改这一场的正文、不许删已有分支；你只负责新增。
+- 如果这一场的分支已经足够（≥4 条且有 canon），返回空数组并在 note 里说明。
+
+【输出契约】
+{ "branches": [{ "text": "问徐婆婆：钟声是谁敲的", "intent": "探问", "kind": "secret", "to": "scene_3", "requires": { "stat": "insight", "min": 7 }, "hint": "洞察不足 7，这句话你还问不出口", "check": { "stat": "insight", "dc": 9 }, "effects": { "stats": { "insight": 1 } }, "failEffects": { "clocks": { "danger": 1 } } }], "note": "补了两条：一条问出口，一条绕到沉钟渡" }`
+
 export interface RoleDefinition {
   key: AgentKey
   name: string
@@ -259,6 +280,7 @@ export const ROLES: Record<string, RoleDefinition> = {
   cartographer: { key: 'cartographer', name: '地图测绘师', blurb: '把世界落成可走的地图', system: MAP, json: true },
   levelwright: { key: 'levelwright', name: '关卡设计师', blurb: '三幕结构与选项设计', system: LEVEL, json: true },
   adapter: { key: 'adapter', name: '原文校订者', blurb: '按你的要求就地改原文', system: ADAPTER, json: true },
+  branchsmith: { key: 'branchsmith', name: '分支设计师', blurb: '在某一场景里补几条路', system: BRANCHSMITH, json: true },
   arbiter: { key: 'arbiter', name: '因果校验官', blurb: '找出死路与断裂', system: ARBITER, json: true },
 }
 

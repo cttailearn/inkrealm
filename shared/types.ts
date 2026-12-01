@@ -374,6 +374,7 @@ export type AgentKey =
   | 'cartographer'
   | 'levelwright'
   | 'adapter'
+  | 'branchsmith'
   | 'arbiter'
 
 export interface TurnRecord {
@@ -492,6 +493,7 @@ export const AGENT_NAMES: Record<string, string> = {
   cartographer: '情节测绘师',
   levelwright: '关卡设计师',
   adapter: '原文校订者',
+  branchsmith: '分支设计师',
   arbiter: '因果校验官',
 }
 
@@ -500,6 +502,46 @@ export const BRANCH_KIND_LABELS: Record<Branch['kind'], string> = {
   side: '岔路',
   secret: '隐秘',
   leave: '收束',
+}
+
+/* ── 编辑器 ─────────────────────────────────────────────────────────────
+ * 编译完成之后，关卡就不是模型说了算了：玩家/作者可以自己改分支，
+ * 也可以让「分支设计师」在一个场景里补上缺的那几条路。
+ * 这里的所有改动都直接落到 blueprint.json，游玩时读的就是改后的这份。
+ */
+
+/** 手动新增/修改一条分支时提交的内容（id 由服务端给）。 */
+export interface BranchDraft {
+  text: string
+  to: string
+  kind?: Branch['kind']
+  intent?: string
+  requires?: BranchRequirement
+  check?: { stat: string; dc: number }
+  effects?: StateDelta
+  failEffects?: StateDelta
+  hint?: string
+}
+
+/** 场景本身可编辑的字段（正文 passage 不在此列——那是原文，不在这里改）。 */
+export interface ScenePatch {
+  title?: string
+  summary?: string
+  objective?: string
+  atmosphere?: string
+  mustEvents?: string[]
+}
+
+/** 编辑接口统一返回整份蓝图，前端直接换掉，不用自己拼。 */
+export interface EditResult {
+  blueprint: Blueprint
+  scene: Scene
+}
+
+/** 「让 AI 补分支」的结果：这次补了哪几条、说了什么。 */
+export interface BranchSuggestResult {
+  branches: Branch[]
+  note: string
 }
 
 export const DEFAULT_STATS: StatDef[] = [

@@ -6,6 +6,7 @@ import { Empty, Modal, hueVar } from './ui.tsx'
 interface Props {
   projects: ProjectMeta[]
   onOpen: (project: ProjectMeta) => void
+  onEdit: (project: ProjectMeta) => void
   onDelete: (project: ProjectMeta) => void
   onRefresh: () => void
 }
@@ -27,7 +28,7 @@ function ctaText(p: ProjectMeta): string {
   return '编译这本书'
 }
 
-export default function Library({ projects, onOpen, onDelete, onRefresh }: Props) {
+export default function Library({ projects, onOpen, onEdit, onDelete, onRefresh }: Props) {
   const [showNew, setShowNew] = useState(false)
   const [title, setTitle] = useState('')
   const [author, setAuthor] = useState('')
@@ -208,6 +209,18 @@ export default function Library({ projects, onOpen, onDelete, onRefresh }: Props
                 >
                   删除
                 </button>
+                {p.status === 'ready' ? (
+                  <button
+                    className="btn small"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onEdit(p)
+                    }}
+                    title="改选项、补分支、让 AI 补几条路"
+                  >
+                    编辑
+                  </button>
+                ) : null}
                 <button className="btn small primary">{ctaText(p)}</button>
               </div>
             </div>

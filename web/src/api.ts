@@ -1,4 +1,4 @@
-/** 与后端通信：普通 JSON + 两条 SSE 流（编译 / 回合） */
+/** 与后端通信：普通 JSON + 一条 SSE 流（编译过程） */
 
 export async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
@@ -7,20 +7,23 @@ export async function getJson<T>(url: string): Promise<T> {
   return body as T
 }
 
-export async function postJson<T>(url: string, payload?: unknown): Promise<T> {
+async function send<T>(url: string, method: 'POST' | 'PATCH' | 'DELETE', payload?: unknown): Promise<T> {
   const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload ?? {}),
+    method,
+    ...(method === 'DELETE'
+      ? {}
+      : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload ?? {}) }),
   })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error((body as { error?: string }).error ?? `请求失败（${res.status}）`)
   return body as T
 }
 
-export async function del(url: string): Promise<void> {
-  const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`删除失败（${res.status}）`)
+export const postJson = <T,>(url: string, payload?: unknown): Promise<T> => send<T>(url, 'POST', payload)
+export const patchJson = <T,>(url: string, payload?: unknown): Promise<T> => send<T>(url, 'PATCH', payload)
+
+export async function del<T = unknown>(url: string): Promise<T> {
+  return send<T>(url, 'DELETE')
 }
 
 /**

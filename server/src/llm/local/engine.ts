@@ -25,7 +25,7 @@ import type {
   WorldCore,
   WorldRule,
 } from '../../../../shared/types.ts'
-import { asArray, asString, asStringArray } from '../../util/json.ts'
+import { asArray, asRecord, asString, asStringArray } from '../../util/json.ts'
 import { clamp, pick, seeded, splitSentences, truncate } from '../../util/misc.ts'
 import { analyzeNovel, pickExcerpt, type Analysis } from './analyze.ts'
 import { ambientLine, checkParagraph, closingLine, echoIntent, lexiconFor, moodWord, phrase, sceneParagraph } from './compose.ts'
@@ -653,6 +653,8 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genValidation(payload))
     case 'adapt':
       return JSON.stringify(genAdapt(payload))
+    case 'branch':
+      return JSON.stringify(genBranches(payload))
     default:
       return '……'
   }
@@ -666,3 +668,98 @@ function genAdapt(p: Payload): { edits: unknown[]; note: string } {
     note: req ? '本地引擎不改写正文；要落地改编要求，请在模型设置里接入一个真实模型。' : '没有改编要求，正文保持原文原样。',
   }
 }
+
+/* ────────────────────────── branch（编辑器里补分支） ────────────────────────── */
+
+/**
+ * 分支设计师的离线版：按「这一场缺什么」补路。
+ *
+ * 判定顺序：没有 canon → 补一条主线；canon 少于两条 → 再加一条绕路；
+ * 还没有 secret → 补一条要条件才问得出口的路。全部用这一场真实的人物、
+ * 地点与属性生成，所以补出来的选项点下去就能走。
+ */
+function genBranches(p: Payload): { branches: unknown[]; note: string } {
+  const scene = asRecord(p['scene'])
+  const scenes = asArray<Record<string, unknown>>(p['scenes'])
+  const characters = asArray<Record<string, unknown>>(p['characters'])
+  const statKeys = asArray<Record<string, unknown>>(p['stats']).map((s) => S(s['key'])).filter(Boolean)
+  const clockKeys = asArray<Record<string, unknown>>(p['clocks']).map((s) => S(s['key'])).filter(Boolean)
+  const rng = seeded(`${S(scene['id'])}:branch:${S(p['note'])}:${scenes.length}`)
+
+  const selfId = S(scene['id'])
+  const existing = asArray<Record<string, unknown>>(scene['branches'])
+  const hasCanon = existing.some((b) => S(b['kind']) === 'canon')
+  const hasSecret = existing.some((b) => S(b['kind']) === 'secret')
+  /* 补出来的选项不能和已有的撞字——同一句话出现两次，玩家只会以为界面坏了 */
+  const taken = new Set(existing.map((b) => S(b['text'])).filter(Boolean))
+  const takeText = (options: string[]): string | null => options.find((t) => t && !taken.has(t)) ?? null
+  const nextId = S(scene['nextId'])
+  const altId = S(scene['alternateId'])
+  const prevId = S(scene['previousId'])
+  const fallbackTo = nextId || altId || prevId || scenes.map((s) => S(s['id'])).find((id) => id && id !== selfId) || selfId
+
+  const stat = statKeys.length ? pick(statKeys, rng) : 'insight'
+  const clock = clockKeys.length ? pick(clockKeys, rng) : 'danger'
+  const who = npcNameOf(p, asArray<unknown>(scene['participants']).map((x) => S(x)))
+  const title = S(scene['title'], '这一场')
+  const objective = S(scene['objective'])
+  const nextTitle = S(scenes.find((s) => S(s['id']) === nextId)?.['title'], '下一处')
+  const altTitle = S(scenes.find((s) => S(s['id']) === altId)?.['title'], '另一处')
+
+  const branches: Record<string, unknown>[] = []
+  if (!hasCanon) {
+    const text = takeText([`接着往下走，去${nextTitle}`, `顺着这一段的线索，往${nextTitle}去`, '按原著的顺序读下去'])
+    if (text) {
+      taken.add(text)
+      branches.push({ text, intent: '跟随原著推进主线', kind: 'canon', to: fallbackTo })
+    }
+  }
+  {
+    const text = takeText([
+      altId ? `绕去${altTitle}看看` : `在${title}再走一圈`,
+      altId ? `先去${altTitle}转一圈，再回来` : `在${title}里多看两眼`,
+      '停下来，把周围细看一遍',
+    ])
+    if (text) {
+      taken.add(text)
+      branches.push({
+        text,
+        intent: '岔开主线，先摸清周围',
+        kind: 'side',
+        to: altId || prevId || fallbackTo,
+        check: { stat, dc: 8 + Math.floor(rng() * 5) },
+        effects: { stats: { [stat]: 1 } },
+        failEffects: { clocks: { [clock]: 1 } },
+      })
+    }
+  }
+  if (!hasSecret) {
+    const min = 6 + Math.floor(rng() * 2)
+    const ask = objective ? objective.slice(0, 12) : '这里到底藏着什么'
+    const text = takeText([
+      who ? `问${who}：${ask}` : `追着${title}里那条线索再问一句`,
+      who ? `拉住${who}，问一句不该问的` : '问一句没人敢问的话',
+    ])
+    if (text) {
+      taken.add(text)
+      branches.push({
+        text,
+        intent: '探问',
+        kind: 'secret',
+        to: nextId || fallbackTo,
+        requires: { stat, min },
+        hint: `${STAT_LABELS[stat] ?? stat}不足 ${min}，这句话你还问不出口`,
+        check: { stat, dc: 10 + Math.floor(rng() * 4) },
+        effects: { stats: { [stat]: 1 }, flags: [`hint_${selfId}`] },
+        failEffects: { clocks: { [clock]: 1 }, stats: { will: -1 } },
+      })
+    }
+  }
+  return {
+    branches: branches.slice(0, 4),
+    note: branches.length
+      ? `本地分支设计师补了 ${branches.length} 条路（这一场现在 ${existing.length + branches.length} 条选项）。想要更贴原著的选项，在「模型设置」里接入真实模型再点一次。`
+      : '这一场的选项已经够密了，本地引擎没有再补——接入真实模型可以让它读着原文再想几条。',
+  }
+}
+

@@ -5,12 +5,14 @@ import type { SettingsPayload } from './kinds.ts'
 import Library from './Library.tsx'
 import Compile from './Compile.tsx'
 import Game from './Game.tsx'
+import Editor from './Editor.tsx'
 import SettingsPanel from './SettingsPanel.tsx'
 
 type View =
   | { name: 'library' }
   | { name: 'compile'; project: ProjectMeta }
   | { name: 'game'; project: ProjectMeta }
+  | { name: 'editor'; project: ProjectMeta }
 
 export default function App() {
   const [view, setView] = useState<View>({ name: 'library' })
@@ -74,6 +76,10 @@ export default function App() {
     void refreshProjects()
   }, [refreshProjects])
 
+  const openEditor = useCallback((project: ProjectMeta) => {
+    setView({ name: 'editor', project })
+  }, [])
+
   const isGame = view.name === 'game'
   const providerName =
     providers.find((p) => p.id === settings?.settings.provider)?.name ?? settings?.settings.provider ?? ''
@@ -99,11 +105,13 @@ export default function App() {
             <span className="tag">
               {view.name === 'game'
                 ? '游玩中'
-                : compileStage === 'ready'
-                  ? '已就绪'
-                  : compileStage === 'error'
-                    ? '编译中断'
-                    : '编译中'}
+                : view.name === 'editor'
+                  ? '编辑中'
+                  : compileStage === 'ready'
+                    ? '已就绪'
+                    : compileStage === 'error'
+                      ? '编译中断'
+                      : '编译中'}
             </span>
           </div>
         ) : null}
@@ -128,7 +136,13 @@ export default function App() {
 
       <div style={{ flex: 1, minHeight: 0, overflow: isGame ? 'hidden' : 'auto', display: 'flex', flexDirection: 'column' }}>
         {view.name === 'library' ? (
-          <Library projects={projects} onOpen={openProject} onDelete={removeProject} onRefresh={refreshProjects} />
+          <Library
+            projects={projects}
+            onOpen={openProject}
+            onEdit={openEditor}
+            onDelete={removeProject}
+            onRefresh={refreshProjects}
+          />
         ) : view.name === 'compile' ? (
           <Compile
             projectId={view.project.id}
@@ -141,8 +155,15 @@ export default function App() {
             onChanged={refreshProjects}
             onStage={setCompileStage}
           />
+        ) : view.name === 'editor' ? (
+          <Editor
+            projectId={view.project.id}
+            title={view.project.title}
+            onBack={toLibrary}
+            onPlay={() => setView({ name: 'game', project: view.project })}
+          />
         ) : (
-          <Game projectId={view.project.id} onBack={toLibrary} />
+          <Game projectId={view.project.id} onBack={toLibrary} onEdit={() => openEditor(view.project)} />
         )}
       </div>
 

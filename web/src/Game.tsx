@@ -26,6 +26,7 @@ import { Avatar, Meter, Modal, Spinner } from './ui.tsx'
 interface Props {
   projectId: string
   onBack: () => void
+  onEdit?: () => void
 }
 
 interface Opening {
@@ -206,7 +207,7 @@ function EndingCard({ ending }: { ending: Ending }) {
   )
 }
 
-export default function Game({ projectId, onBack }: Props) {
+export default function Game({ projectId, onBack, onEdit }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null)
   const [bible, setBible] = useState<WorldBible | null>(null)
   const [blueprint, setBlueprint] = useState<Blueprint | null>(null)
@@ -725,6 +726,11 @@ export default function Game({ projectId, onBack }: Props) {
                   回到书架
                 </button>
               </div>
+              {onEdit ? (
+                <button type="button" className="btn ghost small" style={{ width: '100%', marginTop: 8 }} onClick={onEdit}>
+                  编辑这一本的选项
+                </button>
+              ) : null}
             </section>
           </div>
         </aside>

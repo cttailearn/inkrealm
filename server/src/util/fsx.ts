@@ -76,6 +76,19 @@ export function listDirs(dir: string): string[] {
   }
 }
 
+/** 目录里的文件名（不含扩展名），按名字升序。 */
+export function listFiles(dir: string, ext = ''): string[] {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && (!ext || d.name.endsWith(ext)))
+      .map((d) => (ext ? d.name.slice(0, -ext.length) : d.name))
+      .sort()
+  } catch {
+    return []
+  }
+}
+
 export function removeDir(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true })
 }

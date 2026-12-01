@@ -9,9 +9,12 @@
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type {
+  BranchDraft,
   CompileEvent,
+  EditResult,
   ProjectMeta,
   ProviderInfo,
+  ScenePatch,
   SessionData,
   Settings,
   TurnResponse,
@@ -19,6 +22,8 @@ import type {
 import { runCompile } from '../pipeline/compile.ts'
 import { PlayError, playTurn } from '../game/play.ts'
 import { branchChoices, initState } from '../game/engine.ts'
+import { makeBackend } from '../llm/backend.ts'
+import { EditError, addBranch, patchScene, removeBranch, repairBranchIds, suggestBranches, updateBranch } from '../edit/ops.ts'
 import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
 import {
@@ -210,6 +215,7 @@ api.post('/projects/:id/sessions', (c) => {
   const bible = readBible(id)
   const blueprint = readBlueprint(id)
   if (!meta || !bible || !blueprint) return c.json({ error: '工程尚未编译完成' }, 400)
+  if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
 
   const session: SessionData = {
     id: newId('save'),
@@ -256,6 +262,7 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
   const session = readSession(projectId, sessionId)
   if (!meta || !bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
   if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
+  if (repairBranchIds(blueprint)) writeBlueprint(projectId, blueprint)
 
   const body = (await c.req.json().catch(() => ({}))) as { choiceId?: string }
   const choiceId = (body.choiceId ?? '').trim()
@@ -277,3 +284,115 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
     return c.json({ error: truncate(err instanceof Error ? err.message : String(err), 400) }, 500)
   }
 })
+
+/* ─────────────────────────── 编辑器 ─────────────────────────── */
+/*
+ * 编译完成之后蓝图层就是可编辑的数据：改一场的结构、改一条选项、加一条选项，
+ * 或者让「分支设计师」在一个场景里补几条路。所有改动立刻写回 blueprint.json，
+ * 已有的存档下一次选择就用上新分支；游玩期依旧不调用模型。
+ */
+
+function needBlueprint(id: string) {
+  const meta = readMeta(id)
+  const blueprint = readBlueprint(id)
+  if (!meta || !blueprint) return null
+  // 老数据可能有重复的分支 id（早期「AI 补分支」的 bug），读的时候顺手修掉
+  if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
+  return { meta, blueprint }
+}
+
+api.get('/projects/:id/blueprint', (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  return c.json({ blueprint: found.blueprint })
+})
+
+api.patch('/projects/:id/scenes/:sid', async (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as ScenePatch
+  try {
+    const scene = patchScene(found.blueprint, c.req.param('sid'), body)
+    writeBlueprint(c.req.param('id'), found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    return c.json({ blueprint: found.blueprint, scene } satisfies EditResult)
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+api.post('/projects/:id/scenes/:sid/branches', async (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as BranchDraft
+  try {
+    const branch = addBranch(found.blueprint, c.req.param('sid'), body)
+    writeBlueprint(c.req.param('id'), found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    const scene = found.blueprint.scenes.find((s) => s.id === c.req.param('sid'))!
+    return c.json({ blueprint: found.blueprint, scene, branch })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+api.patch('/projects/:id/scenes/:sid/branches/:bid', async (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as BranchDraft
+  try {
+    const branch = updateBranch(found.blueprint, c.req.param('sid'), c.req.param('bid'), body)
+    writeBlueprint(c.req.param('id'), found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    const scene = found.blueprint.scenes.find((s) => s.id === c.req.param('sid'))!
+    return c.json({ blueprint: found.blueprint, scene, branch })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+api.delete('/projects/:id/scenes/:sid/branches/:bid', (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  try {
+    const branch = removeBranch(found.blueprint, c.req.param('sid'), c.req.param('bid'))
+    writeBlueprint(c.req.param('id'), found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    const scene = found.blueprint.scenes.find((s) => s.id === c.req.param('sid'))!
+    return c.json({ blueprint: found.blueprint, scene, branch })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+/** AI 补分支：只在编辑器里点按钮时调用模型，游玩期没有任何智能体。 */
+api.post('/projects/:id/scenes/:sid/suggest', async (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const bible = readBible(c.req.param('id'))
+  if (!bible) return c.json({ error: '世界设定不存在，先把这本书编译完' }, 400)
+  const body = (await c.req.json().catch(() => ({}))) as { note?: string }
+  try {
+    const backend = await makeBackend(getSettings())
+    const res = await suggestBranches({
+      blueprint: found.blueprint,
+      bible,
+      sceneId: c.req.param('sid'),
+      note: body.note,
+      backend,
+      signal: c.req.raw.signal,
+    })
+    writeBlueprint(c.req.param('id'), found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    return c.json({ branches: res.branches, note: res.note, blueprint: found.blueprint })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    const message = err instanceof Error ? err.message : String(err)
+    return c.json({ error: truncate(`补分支失败：${message}`, 400) }, 500)
+  }
+})
+

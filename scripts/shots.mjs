@@ -115,6 +115,18 @@ await shot('game-second-turn')
 await page.locator('.table-col.right .side-scroll').evaluate((el) => el.scrollTo({ top: el.scrollHeight, behavior: 'instant' }))
 await shot('game-side-panel')
 
+// 编辑器：编译完还能改选项、还能让「分支设计师」补几条
+await page.getByRole('button', { name: /编辑这一本的选项/ }).first().click()
+await page.locator('.editor-grid').first().waitFor({ timeout: 20000 })
+await shot('editor')
+
+await page.locator('.editor-scene').nth(3).click()
+await page.getByPlaceholder(/想补什么路/).fill('想让主角先去问摆渡人，再决定要不要上船')
+await page.getByRole('button', { name: /^补几条$/ }).click()
+await page.locator('.flashline').first().waitFor({ timeout: 30000 })
+await page.locator('.flashline').first().scrollIntoViewIfNeeded()
+await shot('editor-suggest')
+
 await browser.close()
 await restore()
 console.log('✅ 截图完成')

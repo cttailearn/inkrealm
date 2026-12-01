@@ -10,7 +10,7 @@
  */
 
 import type { ProjectMeta, SessionData, WorldBible, Blueprint } from '../../../shared/types.ts'
-import { PROJECTS_DIR, ensureDir, exists, listDirs, readJson, readJsonOr, readText, removeDir, writeJson, writeText } from '../util/fsx.ts'
+import { PROJECTS_DIR, ensureDir, exists, listDirs, listFiles, readJson, readJsonOr, readText, removeDir, writeJson, writeText } from '../util/fsx.ts'
 
 export function projectDir(id: string): string {
   return `${PROJECTS_DIR}/${id}`
@@ -107,7 +107,8 @@ export function writeSession(session: SessionData): void {
 export function listSessionIds(projectId: string): string[] {
   const dir = sessionsDir(projectId)
   if (!exists(dir)) return []
-  return listDirs(dir).filter((name) => exists(`${dir}/${name}.json`))
+  // 存档是 sessions/<id>.json 这样的文件——之前误用了 listDirs，导致「继续上一次存档」永远找不到
+  return listFiles(dir, '.json')
 }
 
 /** 最近的存档（按文件修改时间粗排：会话 id 前缀是时间戳）。 */
