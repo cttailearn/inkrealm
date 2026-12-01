@@ -5,7 +5,7 @@
  * 然后把这一场的原文段落原样翻出来。所以每一屏正文都是小说里真实存在的句子。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Blueprint,
   CheckOutcome,
@@ -21,7 +21,7 @@ import type {
 } from '../../shared/types.ts'
 import { BRANCH_KIND_LABELS, DEFAULT_CLOCKS, DEFAULT_STATS, ENDING_LABELS, ITEM_KIND_LABELS, ROLE_LABELS } from '../../shared/types.ts'
 import { getJson, postJson } from './api.ts'
-import { Avatar, Meter, Spinner } from './ui.tsx'
+import { Avatar, Meter, Modal, Spinner } from './ui.tsx'
 
 interface Props {
   projectId: string
@@ -49,7 +49,7 @@ const CLOCK_LABEL = Object.fromEntries(DEFAULT_CLOCKS.map((c) => [c.key, c.label
  * 中文网文一行一段，一章能切出近百段；按六段一屏要点十几次才读到选项，
  * 按七百字一屏才是「读一屏、翻一页」的节奏。
  */
-const PAGE_CHARS = 700
+const PAGE_CHARS = 600
 
 /** 返回每一屏的结束下标（不含）。 */
 function pageBreaks(paras: string[], chars = PAGE_CHARS): number[] {
@@ -64,6 +64,24 @@ function pageBreaks(paras: string[], chars = PAGE_CHARS): number[] {
     }
   }
   return out.length ? out : [paras.length]
+}
+
+/**
+ * 把这一场切成几屏，每屏一页，左右滑动阅读。
+ *
+ * 用 pageBreaks 的切点来分，保证「同一段不会跨两屏被切开」——
+ * 原文的段落是最小单位，一屏一屏读下来就是顺着小说读。
+ */
+function slicePages(paras: string[], chars = PAGE_CHARS): string[][] {
+  if (!paras.length) return [[]]
+  const cuts = pageBreaks(paras, chars)
+  const out: string[][] = []
+  let from = 0
+  for (const to of cuts) {
+    out.push(paras.slice(from, to))
+    from = to
+  }
+  return out.length ? out : [paras]
 }
 
 function hour(iso?: string): string {
@@ -199,9 +217,10 @@ export default function Game({ projectId, onBack }: Props) {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [pendingPick, setPendingPick] = useState('')
-  /** 当前这一屏翻到了第几段（一场可能装了几十段原文）。 */
-  const [readPage, setReadPage] = useState(1)
-  const streamRef = useRef<HTMLDivElement | null>(null)
+  /** 横向翻到第几屏（0 基）。最后一屏是「做决定」的那一屏。 */
+  const [pageIdx, setPageIdx] = useState(0)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const readerRef = useRef<HTMLDivElement | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -282,9 +301,6 @@ export default function Game({ projectId, onBack }: Props) {
       } finally {
         setBusy(false)
         setPendingPick('')
-        window.setTimeout(() => {
-          streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' })
-        }, 60)
       }
     },
     [projectId, session],
@@ -308,42 +324,77 @@ export default function Game({ projectId, onBack }: Props) {
       ? blueprint.systems.clocks.map((c) => ({ key: c.key, label: c.label, max: c.max }))
       : DEFAULT_CLOCKS.map((c) => ({ key: c.key, label: CLOCK_LABEL[c.key] ?? c.label, max: c.max }))
 
-  /* 这一屏还剩多少原文没翻：读完了才给选项，不给玩家「还没看就先选」的机会。 */
+  /* 一场原文切成几屏：横向滑动读，最后一屏才是选项。 */
   const livePassage = latest ? latest.passage : opening?.passage ?? []
-  const breaks = pageBreaks(livePassage)
-  const pages = Math.max(1, breaks.length)
-  const stillReading = !ending && readPage < pages
-  const shownParas = breaks[Math.min(readPage, pages) - 1] ?? livePassage.length
+  const slices = useMemo(() => slicePages(livePassage), [livePassage])
+  const pageCount = slices.length + 1
+  const onChoicePage = pageIdx >= slices.length
+  const curLines = latest ? latest.npcs : opening?.lines ?? []
 
-  useEffect(() => {
-    setReadPage(1)
-  }, [session?.turns.length, opening?.sceneId])
+  /** 翻到第 idx 屏：滚到那一页，并且把「现在读到哪」记下来。 */
+  const goPage = useCallback(
+    (next: number) => {
+      const el = readerRef.current
+      const idx = Math.max(0, Math.min(pageCount - 1, next))
+      setPageIdx(idx)
+      if (!el || !el.clientWidth) return
+      el.scrollTo({ left: idx * el.clientWidth, behavior: 'smooth' })
+    },
+    [pageCount],
+  )
 
-  const readOn = useCallback(() => {
-    setReadPage((p) => p + 1)
-    window.setTimeout(() => {
-      streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' })
-    }, 60)
+  /* 手指/触控板滑到哪儿，页码就跟到哪儿。 */
+  const onReaderScroll = useCallback(() => {
+    const el = readerRef.current
+    if (!el || !el.clientWidth) return
+    const idx = Math.round(el.scrollLeft / el.clientWidth)
+    setPageIdx((prev) => (prev === idx ? prev : idx))
   }, [])
 
-  /* 读完了，把选项滚进视野——不然玩家还得自己往下找。 */
+  /* 换了一回合就回到第一屏——新的一屏从这一场的开头读起。 */
   useEffect(() => {
-    if (stillReading) return
-    const t = window.setTimeout(() => {
-      streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' })
-    }, 60)
-    return () => window.clearTimeout(t)
-  }, [stillReading])
+    setPageIdx(0)
+    readerRef.current?.scrollTo({ left: 0 })
+  }, [session?.turns.length, opening?.sceneId, projectId])
 
-  /* 数字键选选项、空格/回车往下读：在输入法/按钮焦点之外都生效 */
+  /* 鼠标滚轮也当成左右滑动：竖着滚滚轮翻页，比拖滚动条自然。 */
+  useEffect(() => {
+    const el = readerRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+      if (el.scrollWidth <= el.clientWidth + 4) return
+      e.preventDefault()
+      el.scrollLeft += e.deltaY
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [loading, slices.length])
+
+  /* ←/→ 翻屏，空格/回车翻到下一屏，数字键只在「选项」那一屏生效 */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (busy || ending) return
-      if (stillReading && (e.key === ' ' || e.key === 'Enter')) {
+      if (historyOpen) return
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'TEXTAREA' || tag === 'INPUT') return
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault()
-        readOn()
+        goPage(pageIdx + 1)
         return
       }
+      if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault()
+        goPage(pageIdx - 1)
+        return
+      }
+      if (e.key === ' ' || e.key === 'Enter') {
+        if (!onChoicePage) {
+          e.preventDefault()
+          goPage(pageIdx + 1)
+        }
+        return
+      }
+      if (busy || ending || !onChoicePage) return
       const n = Number.parseInt(e.key, 10)
       if (!Number.isFinite(n) || n < 1 || n > 9) return
       const c = choices[n - 1]
@@ -353,7 +404,7 @@ export default function Game({ projectId, onBack }: Props) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [busy, choices, ending, play, readOn, stillReading])
+  }, [busy, choices, ending, goPage, historyOpen, onChoicePage, pageIdx, play])
 
   if (loading) {
     return (
@@ -465,53 +516,52 @@ export default function Game({ projectId, onBack }: Props) {
           </div>
         </aside>
 
-        {/* ── 中栏：正文与选择 ── */}
+        {/* ── 中栏：一屏一页，左右滑动读正文 ── */}
         <main className="table-col center">
-          <div className="story" ref={streamRef}>
-            <div className="turn-block">
-              <div className="turn-head">
-                <span className="turn-no">序</span>
-                <span className="muted small">{blueprint?.opening.situation ?? ''}</span>
-              </div>
-              {opening?.hook ? (
-                <p className="muted small hook-line">
-                  <span className="hook-label">引子</span>
-                  {opening.hook}
-                </p>
-              ) : null}
-              <Passage paras={opening?.passage ?? []} limit={session?.turns.length ? undefined : shownParas} />
-              <NpcLines lines={opening?.lines ?? []} paras={opening?.passage ?? []} />
-            </div>
-
-            {session?.turns.map((t, i) => (
-              <TurnBlock
-                key={t.id}
-                record={t}
-                limit={i === session.turns.length - 1 && stillReading ? shownParas : undefined}
-              />
+          <div className="reader" ref={readerRef} onScroll={onReaderScroll}>
+            {slices.map((paras, i) => (
+              <section className="reader-page" key={`page-${i}`}>
+                <div className="reader-inner">
+                  {i === 0 ? (
+                    <>
+                      <div className="turn-head">
+                        <span className="turn-no">{latest ? `第 ${latest.turn} 回合` : '序'}</span>
+                        {latest?.choiceText ? (
+                          <span className="turn-pick">你选了「{latest.choiceText}」</span>
+                        ) : (
+                          <span className="turn-pick">{scene?.title ?? ''}</span>
+                        )}
+                        {scene?.sourceRef ? (
+                          <span className="muted small turn-src">{sourceLine(scene)}</span>
+                        ) : null}
+                      </div>
+                      {!latest && opening?.hook ? (
+                        <p className="muted small hook-line">
+                          <span className="hook-label">引子</span>
+                          {opening.hook}
+                        </p>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <Passage paras={paras} />
+                  {i === slices.length - 1 ? <NpcLines lines={curLines} paras={livePassage} /> : null}
+                </div>
+              </section>
             ))}
 
-            {ending ? <EndingCard ending={ending} /> : null}
-
-            {!ending ? (
-              <div className="composer-wrap">
-                {stillReading ? (
-                  <>
-                    <div className="composer-head">
-                      <span>
-                        读到第 {shownParas} / {livePassage.length} 段
-                      </span>
-                      <span className="muted small">按空格或回车继续</span>
-                    </div>
-                    <button type="button" className="btn primary read-on" onClick={readOn}>
-                      继续读下去 →
-                    </button>
-                  </>
+            <section className="reader-page choice-page">
+              <div className="reader-inner">
+                {latest?.check ? <CheckBlock check={latest.check} /> : null}
+                {latest ? <DeltaLine record={latest} /> : null}
+                {ending ? (
+                  <EndingCard ending={ending} />
                 ) : (
                   <>
                     <div className="composer-head">
                       <span>{busy ? `${pendingPick}…` : '你要怎么做？'}</span>
-                      <span className="muted small">点选项，或按数字键 1-{Math.min(9, choices.length)}</span>
+                      <span className="muted small">
+                        点选项，或按数字键 1-{Math.min(9, choices.length)}
+                      </span>
                     </div>
                     {busy ? (
                       <span className="row-inline">
@@ -520,16 +570,87 @@ export default function Game({ projectId, onBack }: Props) {
                     ) : (
                       <ChoiceList choices={choices} busy={busy} onPick={play} />
                     )}
+                    {ending ? null : (
+                      <p className="muted small choice-foot">
+                        这一场读完了。选一个方向，下一页就是新的原文。
+                      </p>
+                    )}
                   </>
                 )}
               </div>
-            ) : (
-              <div className="composer-wrap">
-                <p className="muted">这一局到这里结束了。你可以重开一局，去走另一条路。</p>
-              </div>
-            )}
+            </section>
+          </div>
+
+          <div className="reader-bar">
+            <button
+              type="button"
+              className="pager"
+              onClick={() => goPage(pageIdx - 1)}
+              disabled={pageIdx === 0}
+              aria-label="上一屏"
+            >
+              ‹
+            </button>
+            <div className="page-dots">
+              {Array.from({ length: pageCount }, (_, i) => (
+                <button
+                  key={`dot-${i}`}
+                  type="button"
+                  className={`dot${i === pageIdx ? ' on' : ''}`}
+                  onClick={() => goPage(i)}
+                  aria-label={`第 ${i + 1} 屏`}
+                />
+              ))}
+            </div>
+            <span className="muted small pager-count">
+              {pageIdx + 1} / {pageCount}
+            </span>
+            <span className="muted small pager-hint">左右滑动 · ←/→ 翻屏</span>
+            {session?.turns.length ? (
+              <button type="button" className="btn ghost small" onClick={() => setHistoryOpen(true)}>
+                回看
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="pager"
+              onClick={() => goPage(pageIdx + 1)}
+              disabled={pageIdx >= pageCount - 1}
+              aria-label="下一屏"
+            >
+              ›
+            </button>
           </div>
         </main>
+
+        {historyOpen ? (
+          <Modal
+            title="这一局走过的路"
+            hint={`${session?.turns.length ?? 0} 回合 · 正文与当时读到的一样`}
+            onClose={() => setHistoryOpen(false)}
+            wide
+          >
+            <div className="history-scroll">
+              {session?.turns.map((t) => (
+                <div className="turn-block" key={t.id}>
+                  <div className="turn-head">
+                    <span className="turn-no">第 {t.turn} 回合</span>
+                    <span className="muted small">{hour(t.at)}</span>
+                  </div>
+                  {t.choiceText ? (
+                    <div className="action-echo pick">
+                      你选了 <b>{t.choiceText}</b>
+                    </div>
+                  ) : null}
+                  <Passage paras={t.passage} />
+                  <NpcLines lines={t.npcs} paras={t.passage} />
+                  {t.check ? <CheckBlock check={t.check} /> : null}
+                  <DeltaLine record={t} />
+                </div>
+              ))}
+            </div>
+          </Modal>
+        ) : null}
 
         {/* ── 右栏：这本书 ── */}
         <aside className="table-col right">
@@ -613,25 +734,6 @@ export default function Game({ projectId, onBack }: Props) {
 }
 
 /** 一个回合：先写玩家选了什么，再把这一场的原文翻出来。 */
-function TurnBlock({ record, limit }: { record: TurnRecord; limit?: number }) {
-  return (
-    <div className="turn-block">
-      <div className="turn-head">
-        <span className="turn-no">第 {record.turn} 回合</span>
-        <span className="muted small">{hour(record.at)}</span>
-      </div>
-      {record.choiceText ? (
-        <div className="action-echo pick">
-          你选了 <b>{record.choiceText}</b>
-        </div>
-      ) : null}
-      <Passage paras={record.passage} limit={limit} />
-      <NpcLines lines={record.npcs} paras={record.passage} />
-      {record.check ? <CheckBlock check={record.check} /> : null}
-      <DeltaLine record={record} />
-    </div>
-  )
-}
 
 const DELTA_LABEL: Record<string, string> = {
   stats: '属性',
