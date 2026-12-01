@@ -61,7 +61,6 @@ export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
     agenda,
     foreshadow: [],
     visitedScenes: opening ? [opening.id] : [],
-    covered: {},
   }
 }
 
@@ -132,7 +131,6 @@ export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] 
       locked: Boolean(gap),
       ...(gap ? { hint: b.hint || gap } : b.hint ? { hint: b.hint } : {}),
       ...(b.check ? { check: { stat: b.check.stat, label: statLabel(b.check.stat), dc: b.check.dc } } : {}),
-      ...(b.to === null ? { fresh: true } : {}),
     }
   })
 }

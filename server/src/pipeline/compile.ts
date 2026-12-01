@@ -28,6 +28,8 @@ import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson } from '../agents/role.ts'
 import { roleSystem } from '../agents/prompts.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
+import { attachPassages } from './passage.ts'
+import { adaptPassages } from './adapt.ts'
 import {
   coerceCast,
   coerceIssues,
@@ -49,7 +51,9 @@ const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
   { id: 'world', agent: 'worldsmith', desc: '规则、势力、冲突、器物' },
   { id: 'cast', agent: 'castforge', desc: '角色、秘密、关系、弧光' },
   { id: 'plot', agent: 'cartographer', desc: '可通行地图与危险度' },
-  { id: 'level', agent: 'levelwright', desc: '三幕、场景、检定、结局' },
+  { id: 'level', agent: 'levelwright', desc: '三幕、场景、选项、结局' },
+  { id: 'passage', agent: 'levelwright', desc: '把原文段落原样装进每一场' },
+  { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
@@ -278,7 +282,44 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return value
   })
 
-  /* ── 7. 校验 ── */
+  /* ── 7. 装订原文 ── */
+  const blueprint: Blueprint = {
+    acts: level.acts,
+    scenes: level.scenes,
+    endings: level.endings,
+    systems: level.systems,
+    opening: level.opening,
+    victory: level.victory,
+    defeat: level.defeat,
+  }
+  await step('passage', 'levelwright', async () => {
+    const stats = attachPassages(blueprint, chapters, characters)
+    log(
+      'levelwright',
+      'info',
+      `把 ${stats.paragraphs} 段原文装进 ${stats.scenes} 场，抽出 ${stats.lines} 句原文对白`,
+    )
+    if (stats.emptyScenes.length) log('levelwright', 'warn', `这些场次没有分到原文：${stats.emptyScenes.join('、')}`)
+    artifact('passage', blueprint.scenes.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
+    return stats
+  })
+
+  /* ── 7b. 改编（只有玩家提了要求才动原文） ── */
+  const adaptation = (meta.adaptation ?? '').trim()
+  await step('adapt', 'adapter', async () => {
+    if (!adaptation) {
+      log('adapter', 'info', '没有提出改编要求，正文保持原文原样，一个字都没有动')
+      return { applied: 0, rejected: 0, scenes: 0, note: '未改编' }
+    }
+    const res = await adaptPassages({ blueprint, adaptation, backend, ...(signal ? { signal } : {}) })
+    const level2 = res.applied ? 'info' : 'warn'
+    log('adapter', level2, `按你的要求就地改了 ${res.applied} 处（涉及 ${res.scenes} 场）${res.rejected ? `，另有 ${res.rejected} 处没在原文里找到，已跳过` : ''}`)
+    if (res.note) log('adapter', 'info', res.note)
+    artifact('adapt', blueprint.scenes.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
+    return res
+  })
+
+  /* ── 8. 校验 ── */
   let issues: Issue[] = []
   await step('validate', 'arbiter', async () => {
     const res = await askJson<Issue[]>({
@@ -306,7 +347,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return issues
   })
 
-  /* ── 8. 装订 ── */
+  /* ── 9. 装订 ── */
   const finalMeta = await step('assemble', 'compiler', async () => {
     const bible: WorldBible = {
       title: meta.title,
@@ -324,15 +365,6 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       locations,
       items: worldOut.items,
       glossary: worldOut.glossary,
-    }
-    const blueprint: Blueprint = {
-      acts: level.acts,
-      scenes: level.scenes,
-      endings: level.endings,
-      systems: level.systems,
-      opening: level.opening,
-      victory: level.victory,
-      defeat: level.defeat,
     }
 
     writeNovel(meta.id, raw)

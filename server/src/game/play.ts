@@ -1,0 +1,108 @@
+/**
+ * 游玩期引擎：纯计算，不调用任何模型。
+ *
+ * 一本书在编译期就已经把场景、原文段落、选项、阈值、结局全部定好；
+ * 玩家每做一个选择，这里只做三件事：判定 → 结算 → 翻到下一场的原文。
+ * 因此「忠于原文」是结构性的——正文永远是 compile 阶段装订进去的小说原句。
+ */
+
+import type {
+  Blueprint,
+  Ending,
+  GameState,
+  NpcLine,
+  SessionData,
+  StateDelta,
+  TurnRecord,
+  WorldBible,
+} from '../../../shared/types.ts'
+import { newId, nowIso } from '../util/misc.ts'
+import {
+  applyDelta,
+  branchChoices,
+  checkEnding,
+  currentScene,
+  findBranch,
+  moveTo,
+  requirementGap,
+  roll,
+  scene as sceneOf,
+} from './engine.ts'
+
+/** 玩家点了走不通的选项时抛出，API 层翻成 400。 */
+export class PlayError extends Error {}
+
+export interface PlayOptions {
+  session: SessionData
+  bible: WorldBible
+  blueprint: Blueprint
+  choiceId: string
+}
+
+export interface PlayResult {
+  record: TurnRecord
+  state: GameState
+  ending?: Ending
+}
+
+export function playTurn({ session, bible, blueprint, choiceId }: PlayOptions): PlayResult {
+  const prev = session.state
+  const before = currentScene(blueprint, prev)
+  const branch = findBranch(blueprint, prev, choiceId)
+  if (!branch) throw new PlayError('这个选项已经不在当前场景里了')
+  const gap = requirementGap(prev, branch.requires)
+  if (gap) throw new PlayError(`这条路还走不通：${gap}`)
+  const target = sceneOf(blueprint, branch.to)
+  if (!target) throw new PlayError('这个选项指向的场景不存在，请重新编译这本书')
+
+  const turn = prev.turn + 1
+  const check = branch.check
+    ? roll({ seed: `${session.id}:${turn}:${branch.id}`, stat: branch.check.stat, dc: branch.check.dc, state: prev })
+    : undefined
+
+  let delta: StateDelta = {}
+  if (check) {
+    delta = check.success ? branch.effects ?? {} : branch.failEffects ?? branch.effects ?? {}
+  } else if (branch.effects) {
+    delta = branch.effects
+  }
+
+  let state = applyDelta(prev, delta, blueprint)
+  state = moveTo(state, blueprint, target.id)
+  state = { ...state, turn }
+
+  const choices = branchChoices(blueprint, state)
+  const hit = checkEnding(blueprint, state)
+  const ending = hit ? hit.ending : undefined
+  if (ending) state = { ...state, endingId: ending.id }
+
+  const passage = target.passage ?? []
+  const npcs: NpcLine[] = target.lines ?? []
+
+  const record: TurnRecord = {
+    id: newId('turn'),
+    turn,
+    at: nowIso(),
+    choiceId: branch.id,
+    choiceText: branch.text,
+    passage,
+    narration: passage.join('\n\n'),
+    npcs,
+    ...(check ? { check } : {}),
+    delta,
+    choices,
+    sceneBefore: before.id,
+    sceneAfter: target.id,
+  }
+
+  session.turns.push(record)
+  session.state = state
+  session.updatedAt = nowIso()
+
+  return { record, state, ...(ending ? { ending } : {}) }
+}
+
+/** 当前场景的原文，用于「重读这一场」。 */
+export function currentPassage(blueprint: Blueprint, state: GameState): string[] {
+  return currentScene(blueprint, state).passage ?? []
+}

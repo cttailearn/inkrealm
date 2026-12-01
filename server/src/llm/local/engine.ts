@@ -449,12 +449,15 @@ function genLevel(p: Payload): {
         excerpt: truncate(mustEvents.join('') || chText, 220),
       },
       branches: [],
+      passage: [],
+      lines: [],
     })
   }
 
   for (let i = 0; i < scenes.length; i++) {
     const s = scenes[i]!
     const next = scenes[i + 1]
+    const prev = i > 0 ? scenes[i - 1] : undefined
     if (next) s.exits.push({ to: next.id, label: next.title ? `前往${next.title}` : '继续往前', condition: '无' })
     const sameAct = scenes.filter((x) => x.actId === s.actId && x.id !== s.id && x.id !== next?.id)
     let alt: Scene | undefined
@@ -463,24 +466,28 @@ function genLevel(p: Payload): {
       s.exits.push({ to: alt.id, label: '绕道去看看', condition: '无' })
     }
 
-    /* AVG 选项：一条跟着原典走，一条岔开，一条带检定，一条暗线（待展开） */
+    /* AVG 选项：一条跟着原典走，一条绕道回看，一条带检定，一条暗线。
+       游玩期不生成场景，所以每个 to 都必须落在真实场景上——实在没有下一场就回到起点。 */
     const stat = s.check?.stat ?? 'insight'
     const statLabel = STAT_LABELS[stat] ?? stat
+    const first = scenes[0]!
+    const fallbackTo = next?.id ?? first.id
+    const sideTo = alt?.id ?? prev?.id ?? fallbackTo
     const branches: Branch[] = [
       {
         id: `br_${s.id}_canon`,
         text: next ? `往${next.title}去` : '把这一夜走完',
         intent: '跟随原著推进主线',
         kind: 'canon',
-        to: next ? next.id : null,
+        to: fallbackTo,
         covers: [0],
       },
       {
         id: `br_${s.id}_side`,
-        text: alt ? `绕去${alt.title}看看` : `在${locName(s.locationId)}再走一圈`,
+        text: alt ? `绕去${alt.title}看看` : prev ? `退回${prev.title}再看一眼` : `在${locName(s.locationId)}再走一圈`,
         intent: '岔开主线，先摸清周围',
         kind: 'side',
-        to: alt ? alt.id : null,
+        to: sideTo,
         covers: [1],
       },
       {
@@ -491,7 +498,7 @@ function genLevel(p: Payload): {
         ),
         intent: '正面推进，成败看这一下',
         kind: 'canon',
-        to: next ? next.id : null,
+        to: fallbackTo,
         check: { stat, dc: s.check?.dc ?? 11 },
         effects: { stats: { [stat]: 1 } },
         failEffects: { clocks: { danger: 1 }, stats: { will: -1 } },
@@ -502,7 +509,7 @@ function genLevel(p: Payload): {
         text: pick(['说出那个不该说的名字', '取出怀里那半枚东西', '问一句没人敢问的话'], rng),
         intent: '触到原典之外的暗线',
         kind: 'secret',
-        to: null,
+        to: alt?.id ?? first.id,
         requires: { stat, min: 7 },
         hint: `${statLabel}不足 7，这句话你还问不出口`,
         covers: [1, 2],
@@ -592,113 +599,9 @@ function genLevel(p: Payload): {
   }
 }
 
-/* ────────────────────────── scenesmith ────────────────────────── */
-
-/**
- * 待展开的分支被选中时，现场写一场。
- * 它必须能接回主线（rejoin），否则玩家会掉进一条没有出口的岔路。
- */
-function genScene(p: Payload): { scene: Record<string, unknown> } {
-  const rng = seeded(`${S(p['title'], 's')}:scenesmith:${S((p['branch'] as Record<string, unknown>)?.['id'], 'x')}:${S(p['branchText'])}`)
-  const branch = (p['branch'] ?? {}) as Record<string, unknown>
-  const from = (p['fromScene'] ?? {}) as Record<string, unknown>
-  const chars = asArray<Record<string, unknown>>(p['characters'])
-  const locations = asArray<Record<string, unknown>>(p['locations'])
-  const player = chars.find((c) => S(c['role']) === 'player')
-  const others = chars.filter((c) => S(c['role']) !== 'player')
-  const locId = S(from['locationId'], S(locations[0]?.['id'], 'loc_1'))
-  const locName = S(locations.find((l) => S(l['id']) === locId)?.['name'], '这里')
-  const rejoin = S(p['rejoin'])
-  const cast = others.slice(0, 2).map((c) => S(c['id'])).filter(Boolean)
-  const branchText = S(branch['text'], S(p['branchText'], '沿着这条路走下去'))
-  const titles = ['门后', '另一条路', '没有灯的那一段', '多余的一间屋子', '回头之前', '水面以下']
-  const id = S(p['newSceneId'], `scene_branch_${Math.abs(Math.round(rng() * 1e6))}`)
-
-  const branches: Branch[] = [
-    {
-      id: `br_${id}_back`,
-      text: rejoin ? '收手，回到刚才那条路上' : '收手，继续往前走',
-      intent: '收束这条岔路，回到原典主线',
-      kind: 'canon',
-      to: rejoin || null,
-      effects: { stats: { insight: 1 } },
-      covers: [0],
-    },
-    {
-      id: `br_${id}_deep`,
-      text: '再往深处走一点',
-      intent: '继续深入这条暗线',
-      kind: 'side',
-      to: null,
-      covers: [1],
-    },
-    {
-      id: `br_${id}_ask`,
-      text: pick(['问身边那个人一句', '先不出声，听一会儿', '把那处痕迹记下来'], rng),
-      intent: '从这条暗线里多拿一点东西',
-      kind: 'canon',
-      to: rejoin || null,
-      check: { stat: pick(['insight', 'guile', 'will'], rng), dc: 11 },
-      effects: { stats: { will: 1 } },
-      failEffects: { clocks: { danger: 1 } },
-      covers: [0, 1],
-    },
-  ]
-
-  return {
-    scene: {
-      id,
-      actId: S(from['actId'], 'act_1'),
-      title: pick(titles, rng),
-      locationId: locId,
-      summary: `你${branchText.replace(/^[「“]|[」”]$/g, '')}。${locName}在这一侧的规矩和外面不太一样。`,
-      atmosphere: S(from['atmosphere'], '安静'),
-      beats: [truncate(branchText, 24), '这条路上有事被藏起来了', '没有别人知道你在这里'],
-      participants: cast,
-      objective: pick(['把这条岔路走到底', '确认这里究竟藏着什么', '找到回去的路'], rng),
-      mustEvents: [
-        `你${branchText}，这件事在原书里没有写过。`,
-        '这条路上的一切，都得你自己判断。',
-      ],
-      branches,
-      ...(cast.length
-        ? {
-            check: {
-              stat: 'insight',
-              dc: 11,
-              success: '你看清了这条岔路通向哪里。',
-              failure: '你看漏了一处，代价延后到账。',
-            },
-          }
-        : {}),
-    },
-  }
-}
-
-/* ────────────────────────── guard ────────────────────────── */
-
-/** 原典校书人：模型的判定会被 coerceCanon 用本地硬证据校正。 */
-function genGuard(p: Payload): Record<string, unknown> {
-  const events = A(p['mustEvents'])
-  const narration = S(p['narration'])
-  if (Boolean(p['fresh'])) {
-    return { ok: true, fidelity: 72, note: '这条岔路原书没有写过，只核了人物有没有走样。', issues: [] }
-  }
-  const hit = events.filter((e) => {
-    const key = e.replace(/[^\u4e00-\u9fa5]/g, '').slice(0, 4)
-    return key.length >= 2 && narration.includes(key)
-  }).length
-  const fidelity = events.length ? Math.round((hit / events.length) * 80) + 15 : 60
-  return {
-    ok: events.length === 0 || hit > 0,
-    fidelity: clamp(fidelity, 5, 99),
-    note: hit ? `对上了 ${hit}/${events.length} 处原典事件。` : '这一段与原典的对应关系偏弱。',
-    issues: [],
-  }
-}
-
 /* ────────────────────────── validate ────────────────────────── */
 
+/** 因果校验：找出没有出口的场景、悬空的目标、从不出场的人物。 */
 function genValidation(p: Payload): { issues: { severity: string; target: string; message: string; fix: string }[] } {
   const sceneArr = asArray<Record<string, unknown>>(p['scenes'])
   const chars = asArray<Record<string, unknown>>(p['characters'])
@@ -727,293 +630,6 @@ function genValidation(p: Payload): { issues: { severity: string; target: string
   return { issues }
 }
 
-/* ────────────────────────── direct ────────────────────────── */
-
-interface DirectorDecision {
-  intent: string
-  tone: string
-  transition: { to: string | null; reason: string }
-  activatedNpcIds: string[]
-  check: { stat: string; dc: number; reason: string } | null
-  stakes: string
-  suggestions: string[]
-}
-
-const INTENT_RULES: { re: RegExp; intent: string }[] = [
-  { re: /(问|打听|询问|试探|追问)/, intent: '探问' },
-  { re: /(看|观察|查看|检查|翻|搜|找)/, intent: '查探' },
-  { re: /(走|去|离开|前往|回|进|出)/, intent: '移动' },
-  { re: /(打|拔剑|攻击|动手|杀|冲|砍)/, intent: '动武' },
-  { re: /(躲|藏|潜行|绕|退)/, intent: '回避' },
-  { re: /(说|告诉|解释|劝|说服|谎)/, intent: '交涉' },
-  { re: /(拿|取|捡|偷|夺)/, intent: '取物' },
-  { re: /(等|守|坐下|不动)/, intent: '等待' },
-]
-
-const RISKY = /(拔|冲|骗|谎|偷|翻|潜|逼|威胁|试探|闯|闯进|抢|追)/
-
-function genDirect(p: Payload): DirectorDecision {
-  const input = S(p['playerInput'])
-  const scene = (p['scene'] ?? {}) as Record<string, unknown>
-  const state = (p['state'] ?? {}) as GameState
-  const charsAll = asArray<Record<string, unknown>>(p['characters'])
-  const rng = seeded(`${S(p['seed'], 's')}:direct:${N(p['turn'], 0)}`)
-
-  let intent = '打量'
-  for (const r of INTENT_RULES) {
-    if (r.re.test(input)) {
-      intent = r.intent
-      break
-    }
-  }
-
-  const exits = asArray<Record<string, unknown>>(scene['exits'])
-  let transition: DirectorDecision['transition'] = { to: null, reason: '' }
-  if (intent === '移动') {
-    const match = exits.find((e) => input.includes(S(e['label'], '§')) || (S(e['label']).length > 2 && input.includes(S(e['label']).slice(-2))))
-    const target = match ? S(match['to']) : exits.length ? S(exits[0]!['to']) : ''
-    if (target) transition = { to: target, reason: input.includes('离开') ? '玩家选择离开当前场景' : '玩家主动前往别处' }
-  }
-
-  const present = asArray<unknown>(scene['participants']).map((x) => S(x))
-  const nameOf = (id: string) => S(charsAll.find((c) => S(c['id']) === id)?.['name'], '对方')
-  const activatedNpcIds = present.slice(0, 2)
-
-  const checkEnabled = RISKY.test(input) || /(问|打听|试探|说服|交涉)/.test(input)
-  const sceneCheck = (scene['check'] ?? {}) as Record<string, unknown>
-  const stat = S(sceneCheck['stat'], 'insight')
-  const dc = clamp(N(sceneCheck['dc'], 12) + (RISKY.test(input) ? 1 : -1), 6, 20)
-
-  const suggestions: string[] = []
-  if (activatedNpcIds.length) suggestions.push(`向${nameOf(activatedNpcIds[0]!)}追问细节`)
-  if (exits.length) suggestions.push(S(exits[0]!['label'], '继续前进'))
-  suggestions.push(pick(['先看一遍四周，再决定', '把手里的东西摊开看', '不说话，等对方先开口', '退半步，换个角度'], rng))
-
-  return {
-    intent,
-    tone: pick(['压抑', '克制', '紧绷', '冷静', '疲惫'], rng),
-    transition,
-    activatedNpcIds,
-    check: checkEnabled ? { stat, dc, reason: `玩家试图在${intent}中取得主动` } : null,
-    stakes: pick(
-      [
-        '这一步能换来什么还不确定，但先失去的东西已经定了。',
-        '对方在等你先动。',
-        '再拖下去，主动权就不在你手里了。',
-      ],
-      rng,
-    ),
-    suggestions: Array.from(new Set(suggestions)).slice(0, 3),
-  }
-}
-
-/* ────────────────────────── act ────────────────────────── */
-
-function genAct(p: Payload): NpcLine {
-  const character = (p['character'] ?? {}) as Record<string, unknown>
-  const scene = (p['scene'] ?? {}) as Record<string, unknown>
-  const input = S(p['playerInput'])
-  const rng = seeded(`${S(character['id'], 'c')}:act:${N(p['turn'], 0)}`)
-  const name = S(character['name'], '对方')
-  const personality = (character['personality'] ?? {}) as Record<string, unknown>
-  const voice = S(personality['voice'])
-  const knows = rng() > 0.45
-
-  const lines = knows
-    ? [
-        `“${pick(['你问错人了。', '这件事，知道的人越少越好。', '你既然问到这儿，我就不瞒你。', '你确定现在要听？'], rng)}”`,
-        `“${truncate(input, 12)}——”${name}把这个词在嘴里转了一圈，“这话我听过一次，说的人后来没再出现。”`,
-        `“${pick(['别在这儿说。', '跟我来。', '你手上那道印子，哪来的？'], rng)}”`,
-      ]
-    : [
-        `“${pick(['不知道。', '我什么都没看见。', '你走吧，我什么都不知道。', '这跟你没关系。'], rng)}”`,
-        `${name}没有立刻回答，只看了一眼${S(scene['title'], '这里')}的方向。`,
-        `“${pick(['问别人去。', '你今天不该来。', '有些事，不知道反而好。'], rng)}”`,
-      ]
-
-  return {
-    characterId: S(character['id'], 'char_0'),
-    name,
-    line: phrase(lines, rng),
-    action: pick(
-      [
-        '把手拢回袖子里',
-        '往后退了半步，正好退到灯照不到的地方',
-        '低头理了理袖口，没看你',
-        '抬眼看你，眼神很平',
-        '做了一个"噤声"的手势',
-      ],
-      rng,
-    ),
-    mood: moodWord(rng),
-    ...(voice ? {} : {}),
-  } as NpcLine
-}
-
-/* ────────────────────────── narrate ────────────────────────── */
-
-function genNarrate(p: Payload): string {
-  const scene = (p['scene'] ?? {}) as Record<string, unknown>
-  const world = (p['world'] ?? {}) as WorldBible
-  const npcs = asArray<Record<string, unknown>>(p['npcs'])
-  const check = p['check'] as Record<string, unknown> | undefined
-  const state = (p['state'] ?? {}) as GameState
-  const turn = N(p['turn'], 1)
-  const seed = S(p['title'], 'inkrealm')
-  const genres = Array.isArray(world.genre) ? world.genre : []
-  const locationName = S(p['locationName']) || S(scene['locationName']) || S(scene['title'], '此地')
-  const rng = seeded(`${seed}:narrate:${turn}`)
-
-  const paras: string[] = []
-  const moved = Boolean(p['moved'])
-  if (turn <= 1 || moved) {
-    paras.push(
-      sceneParagraph({
-        locationName,
-        atmosphere: S(scene['atmosphere']),
-        genres,
-        turn,
-        seed,
-      }),
-    )
-  } else {
-    paras.push(
-      ambientLine({
-        locationName,
-        atmosphere: S(scene['atmosphere']),
-        genres,
-        turn,
-        seed,
-      }),
-    )
-  }
-
-  const choiceObj = (p['choice'] ?? {}) as Record<string, unknown>
-  const choiceKind = S(choiceObj['kind'])
-  const choiceIntent = S(choiceObj['intent'])
-  const playerName = S(p['playerName'])
-  const toYou = (line: string) => (playerName ? line.split(playerName).join('你') : line)
-  const fresh = Boolean(p['fresh'])
-
-  // 原典句 / 原典事件：把书里这一场的句子放进正文，让文字真的落在原著上
-  const canon = (p['canon'] ?? {}) as Record<string, unknown>
-  const mustEvents = asArray<unknown>(scene['mustEvents'])
-    .map((x) => S(x))
-    .filter((x) => x.length >= 4)
-  if (!fresh && mustEvents.length) {
-    paras.push(mustEvents.slice(0, 3).map(toYou).join(''))
-  } else if (!fresh && S(canon['excerpt'])) {
-    const first = splitSentences(S(canon['excerpt']))
-      .map((x) => x.trim())
-      .find((x) => x.length >= 10 && x.length <= 90)
-    if (first) paras.push(toYou(first))
-  }
-
-  // 选「原典」那条路时不要复述选项文案，只写书里发生的事
-  const echoSource = choiceKind === 'canon' ? '' : S(choiceObj['text']) || choiceIntent || S(p['playerInput'])
-  const echo = echoSource ? echoIntent(echoSource, seed, turn) : ''
-  if (echo) paras.push(echo)
-
-  // 台词与动作由气泡单独展示，正文不复述，只写场景、你的动作、检定的余波
-  void npcs
-
-  if (check) {
-    paras.push(
-      checkParagraph({
-        success: Boolean(check['success']),
-        statLabel: S(check['label'], S(check['stat'], '判断')),
-        roll: N(check['roll']),
-        dc: N(check['dc']),
-        seed,
-        turn,
-      }),
-    )
-  }
-
-  // 目标/心事只在开局和每三回合提醒一次，免得每回合都重复同一句
-  if (scene['objective'] && (turn <= 1 || turn % 3 === 0)) {
-    paras.push(
-      pick(
-        [
-          `你还没问到那件事。${S(scene['objective'])}——这个念头像根刺，越往里越清楚。`,
-          `该做的还没做完：${S(scene['objective'])}。`,
-        ],
-        rng,
-      ),
-    )
-  } else if (state.agenda && state.agenda.length && (turn <= 1 || turn % 3 === 0)) {
-    paras.push(`你记着的事还压在那儿：${state.agenda.slice(0, 2).join('；')}。`)
-  }
-
-  paras.push(closingLine(seed, turn, genres))
-
-  const verbosity = S(p['verbosity'], 'normal')
-  const limit = verbosity === 'brief' ? 3 : verbosity === 'rich' ? 6 : 5
-  return paras.slice(0, Math.max(2, limit)).join('\n\n')
-}
-
-/* ────────────────────────── archive ────────────────────────── */
-
-function genArchive(p: Payload): StateDelta {
-  const check = p['check'] as Record<string, unknown> | undefined
-  const npcs = asArray<Record<string, unknown>>(p['npcs'])
-  const scene = (p['scene'] ?? {}) as Record<string, unknown>
-  const state = (p['state'] ?? {}) as GameState
-  const turn = N(p['turn'], 1)
-  const rng = seeded(`${S(p['title'], 's')}:archive:${turn}`)
-  const delta: StateDelta = {}
-
-  if (check) {
-    const ok = Boolean(check['success'])
-    delta.stats = ok ? { insight: 1 } : { vigor: -1, will: -1 }
-    delta.clocks = ok ? { renown: 1 } : { danger: 1 }
-  } else {
-    delta.clocks = { danger: 1 }
-  }
-
-  const flags: Record<string, boolean | number | string> = {}
-  for (const n of npcs) flags[`met_${S(n['characterId'])}`] = true
-  if (Object.keys(flags).length) delta.flags = flags
-
-  const relations: Record<string, number> = {}
-  for (const n of npcs) relations[S(n['characterId'])] = 1
-  if (Object.keys(relations).length) delta.relations = relations
-
-  if (turn === 1) {
-    delta.agendaAdd = [S(scene['objective'], '弄清这里发生了什么')].filter(Boolean)
-  } else if (turn === 3) {
-    delta.agendaAdd = ['确认那个名字是不是真的']
-  }
-
-  if (rng() > 0.65) {
-    delta.foreshadowAdd = [pick(['那盏灯的火苗，是朝里烧的。', '有人在你来之前问过同样的问题。', '地上有第二道影子。'], rng)]
-  }
-
-  const danger = (state.clocks?.['danger'] ?? 0) + (delta.clocks?.['danger'] ?? 0)
-  if (danger >= 10) delta.endingId = 'ending_bad'
-  const vigor = (state.stats?.['vigor'] ?? 12) + (delta.stats?.['vigor'] ?? 0)
-  if (vigor <= 0) delta.endingId = 'ending_bad'
-
-  delta.note = '史官已归档'
-  return delta
-}
-
-/* ────────────────────────── foresee ────────────────────────── */
-
-function genForesee(p: Payload): { hooks: string[] } {
-  const rng = seeded(`${S(p['title'], 's')}:foresee:${N(p['turn'], 1)}`)
-  const pool = [
-    '那个"不该出现的声音"还没有解释。',
-    '有人比你更熟悉这里的路。',
-    '灯油的味道，和某些人身上的味道一样。',
-    '第九夜这个说法，还会再出现一次。',
-    '阿箬从没说过自己父母的姓。',
-  ]
-  return { hooks: [pick(pool, rng), pick(pool, rng)].filter((v, i, a) => a.indexOf(v) === i) }
-}
-
-/* ────────────────────────── 调度 ────────────────────────── */
-
 export function generateLocal(rawJson: string): string {
   let payload: Payload
   try {
@@ -1033,25 +649,20 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genCartography(payload))
     case 'level':
       return JSON.stringify(genLevel(payload))
-    case 'scenesmith':
-      return JSON.stringify(genScene(payload))
-    case 'guard':
-      return JSON.stringify(genGuard(payload))
     case 'validate':
       return JSON.stringify(genValidation(payload))
-    case 'direct':
-      return JSON.stringify(genDirect(payload))
-    case 'act':
-      return JSON.stringify(genAct(payload))
-    case 'narrate':
-      return genNarrate(payload)
-    case 'archive':
-      return JSON.stringify(genArchive(payload))
-    case 'foresee':
-      return JSON.stringify(genForesee(payload))
+    case 'adapt':
+      return JSON.stringify(genAdapt(payload))
     default:
       return '……'
   }
 }
 
-export type { DirectorDecision }
+/** 本地引擎不做「改写原文」这件事：改编要求由真实模型在同一套 from→to 协议下执行。 */
+function genAdapt(p: Payload): { edits: unknown[]; note: string } {
+  const req = S(p['adaptation'])
+  return {
+    edits: [],
+    note: req ? '本地引擎不改写正文；要落地改编要求，请在模型设置里接入一个真实模型。' : '没有改编要求，正文保持原文原样。',
+  }
+}

@@ -10,8 +10,8 @@ interface Props {
   onRefresh: () => void
 }
 
-const COMPILE_CHAIN = ['章节切分', '世界构架', '人物铸形', '情节测绘', '关卡设计', '因果校验']
-const PLAY_CHAIN = ['司命', '叙事者', '角色演员', '史官', '伏笔官']
+const COMPILE_CHAIN = ['章节切分', '世界构架', '人物铸形', '情节测绘', '关卡设计', '原文装订', '因果校验']
+const PLAY_CHAIN = ['翻页读原文', '掷骰结算', '选项分支', '达成结局']
 
 function statusText(p: ProjectMeta): string {
   if (p.status === 'ready') return p.stats.turns > 0 ? `已游玩 ${p.stats.turns} 回合` : '蓝图就绪'
@@ -32,6 +32,7 @@ export default function Library({ projects, onOpen, onDelete, onRefresh }: Props
   const [title, setTitle] = useState('')
   const [author, setAuthor] = useState('')
   const [text, setText] = useState('')
+  const [adaptation, setAdaptation] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
@@ -60,11 +61,13 @@ export default function Library({ projects, onOpen, onDelete, onRefresh }: Props
         title: title.trim(),
         author: author.trim(),
         text,
+        adaptation: adaptation.trim(),
       })
       setShowNew(false)
       setTitle('')
       setAuthor('')
       setText('')
+      setAdaptation('')
       onRefresh()
       onOpen(res.project)
     } catch (err) {
@@ -95,12 +98,12 @@ export default function Library({ projects, onOpen, onDelete, onRefresh }: Props
         <div className="hero-eyebrow">Novel → Playable World</div>
         <h1>把一本书，变成能走进去的世界</h1>
         <p>
-          墨境先读完整本小说：切章、立世界、铸人物、画地图、排关卡、校因果，把散落在纸上的线索收拢成一份
-          <em>世界圣经</em>与一份<em>游戏蓝图</em>。然后它换一副面孔上场——司命判断你的意图，演员替角色开口，
-          叙事者把结果写成现场，史官记下每一点改变。你说的每一句话，都会真正改变这个世界。
+          墨境先读完整本小说：切章、立世界、铸人物、画地图、排关卡、把原文段落逐段装进每一场、再校一遍因果。
+          编译只做一次，做完就落盘——之后你玩的每一屏正文，都是小说里真实存在的句子，只是被切成了可以选择的段落。
+          游玩时不再有任何模型参与，所以它永远离线、立刻响应，也不会把原著写跑偏。
         </p>
         <p className="faint" style={{ fontSize: 13 }}>
-          9 位编译智能体 · 5 位演绎智能体 · 全状态持续记忆 · 可离线运行
+          10 位编译智能体 · 编译一次即可永久游玩 · 游玩期零模型调用 · 正文即原文
         </p>
 
         <div className="pipeline">
@@ -267,6 +270,16 @@ export default function Library({ projects, onOpen, onDelete, onRefresh }: Props
               onChange={(e) => setText(e.target.value)}
               placeholder="把小说全文粘贴在这里。支持「第一章 …」这类标题，没有标题也能自动按篇幅分章。"
               style={{ minHeight: 260 }}
+            />
+          </div>
+          <div className="field">
+            <label>改编要求（可留空）</label>
+            <textarea
+              className="textarea"
+              value={adaptation}
+              onChange={(e) => setAdaptation(e.target.value)}
+              placeholder="留空＝正文一字不改，原样照搬小说。要改就写在这里，例如「把主角改成女性」「删掉所有关于雾的描写」——编译时只在你提到的句子上就地替换，没提到的句子一个标点都不动。"
+              style={{ minHeight: 78 }}
             />
           </div>
           {error ? <p className="cinnabar" style={{ fontSize: 13 }}>{error}</p> : null}

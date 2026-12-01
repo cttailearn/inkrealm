@@ -10,16 +10,12 @@ import type {
   Act,
   Blueprint,
   Branch,
-  CanonVerdict,
   Character,
-  CheckOutcome,
-  Choice,
   ClockDef,
   Ending,
   GameLocation,
   GlossaryEntry,
   Item,
-  NpcLine,
   Scene,
   StateDelta,
   StatDef,
@@ -334,6 +330,8 @@ export function coerceLevel(raw: Record<string, unknown>): {
           }
         : {}),
       branches: coerceBranches(sc['branches']),
+      passage: strList(sc['passage'], 8),
+      lines: [],
     })
   }
 
@@ -347,8 +345,8 @@ export function coerceLevel(raw: Record<string, unknown>): {
       else if (scenes.length > 1) sc.exits.push({ to: scenes[0]!.id, label: '回到起点', condition: '无' })
     }
     sc.mustEvents = sc.mustEvents.length ? sc.mustEvents : sc.beats.slice(0, 3)
-    // 分支：清悬空目标，保证每一场至少有一条可走的路
-    sc.branches = sc.branches.filter((b) => b.to === null || ids.has(b.to))
+    // 分支：编译期就把目标定死，悬空的直接丢掉，保证每一场至少有一条可走的路
+    sc.branches = sc.branches.filter((b) => ids.has(b.to))
     if (!sc.branches.length) {
       sc.branches = sc.exits.slice(0, 3).map((e, k) => ({
         id: `br_${sc.id}_${k + 1}`,
@@ -473,12 +471,15 @@ export function coerceBranch(raw: unknown, index: number): Branch | null {
   }
   const check = rec(b['check'])
   const checkStat = s(check['stat'])
+  // 游玩期不生成场景：没有目标的选项等于死路，直接丢掉
+  const to = typeof toRaw === 'string' ? toRaw.trim().slice(0, 40) : ''
+  if (!to) return null
   return {
     id: s(b['id']).slice(0, 40) || `br_${index + 1}`,
     text,
     intent: s(b['intent']).slice(0, 80) || '推进',
     kind,
-    to: typeof toRaw === 'string' && toRaw.trim() ? toRaw.trim() : null,
+    to,
     ...(Object.keys(requirements).length ? { requires: requirements } : {}),
     ...(checkStat
       ? { check: { stat: CHECK_STATS.has(checkStat) ? checkStat : 'insight', dc: clamp(Math.round(n(check['dc'], 12)), 6, 20) } }
@@ -510,108 +511,6 @@ export function coerceBranches(raw: unknown): Branch[] {
   return out
 }
 
-/** 场景铸形师的产出：一条待展开的分支被选中时现场写一场。 */
-export function coerceScene(raw: Record<string, unknown>): Scene | null {
-  const sc = rec(raw['scene'] ?? raw)
-  const title = s(sc['title']).slice(0, 30)
-  if (!title) return null
-  const check = rec(sc['check'])
-  const statKey = s(check['stat'])
-  return {
-    id: s(sc['id']) || `scene_new`,
-    actId: s(sc['actId']) || 'act_1',
-    title,
-    locationId: s(sc['locationId']) || 'loc_1',
-    summary: s(sc['summary']).slice(0, 400) || title,
-    atmosphere: s(sc['atmosphere']).slice(0, 60) || '安静',
-    beats: strList(sc['beats'], 4),
-    participants: strList(sc['participants'], 4),
-    objective: s(sc['objective']).slice(0, 120) || '走到这一步要看清楚什么',
-    exits: [],
-    mustEvents: strList(sc['mustEvents'], 3),
-    branches: coerceBranches(sc['branches']),
-    ...(s(check['success'])
-      ? {
-          check: {
-            stat: CHECK_STATS.has(statKey) ? statKey : 'insight',
-            dc: clamp(Math.round(n(check['dc'], 11)), 6, 20),
-            success: s(check['success']).slice(0, 160) || '你过去了。',
-            failure: s(check['failure']).slice(0, 160) || '代价比想的更重。',
-          },
-        }
-      : {}),
-  }
-}
-
-/**
- * 原典校书人：判断这段叙事有没有背离原著。
- * 模型给的是判定，但真正的硬证据（覆盖率、越界人名）由本地核对补上，
- * 所以模型挂了也不会失去判定能力。
- */
-/** 叙事里是否演到了这件原典事件：认任意 6 字连续片段，容忍人称改写与标点差异。 */
-function coversEvent(narration: string, event: string): boolean {
-  const ev = event.replace(/[^\u4e00-\u9fa5]/g, '')
-  if (!ev) return false
-  if (ev.length <= 6) return narration.includes(ev)
-  for (let i = 0; i + 6 <= ev.length; i++) if (narration.includes(ev.slice(i, i + 6))) return true
-  return false
-}
-
-/** 这一回合真的演到了原典里的哪几件事（下标）。 */
-export function coveredIndexes(narration: string, events: string[]): number[] {
-  const out: number[] = []
-  events.forEach((ev, i) => {
-    if (coversEvent(narration, ev)) out.push(i)
-  })
-  return out
-}
-
-export function coerceCanon(
-  raw: Record<string, unknown>,
-  ctx: { quote: string; mustEvents: string[]; narration: string; names: string[]; places: string[]; fresh?: boolean },
-): CanonVerdict {
-  const issues: string[] = strList(raw['issues'], 4)
-  const narration = ctx.narration
-  // 覆盖率：叙事里只要出现原典事件的任意 6 字窗口，就算演到了这一件
-  const covered = ctx.mustEvents.filter((ev) => coversEvent(narration, ev)).length
-  const total = Math.max(1, ctx.mustEvents.length)
-  // 越界人名：叙事里出现"某某说：「…」"，但这个人不在人物表里。
-  // 只在"说话动词 + 冒号"这个强句式上判断，避免把"梁上一道影子"这类片段当名字。
-  const known = new Set(ctx.names)
-  const unknown: string[] = []
-  for (const m of narration.matchAll(/([\u4e00-\u9fa5]{2,3})(?=(?:说|道|问|答|喊|叫)(?:了)?[：:])/g)) {
-    const name = m[1]!
-    // 「婆没有」「忽然又」这类片段不是名字：含功能字的一律放过
-    if ([...name].some((ch) => NOT_NAME_CHAR.has(ch))) continue
-    if (!known.has(name) && ![...known].some((k) => k.includes(name) || name.includes(k))) unknown.push(name)
-    if (unknown.length >= 2) break
-  }
-  if (unknown.length) issues.push(`出现了人物表里没有的名字：${unknown.join('、')}`)
-  const fresh = Boolean(ctx.fresh)
-  // 忠实度以本地硬证据为准：模型打的分只在没有可核对事件时才采用。
-  // 现场补写的岔路原书没写过，不拿覆盖率算账，只看人物有没有走样。
-  const computed = fresh
-    ? clamp(72 - unknown.length * 25, 5, 100)
-    : clamp(Math.round((covered / total) * 70 + (unknown.length ? 10 : 25)), 5, 100)
-  const modelFidelity = Number(raw['fidelity'])
-  const fidelity =
-    !fresh && ctx.mustEvents.length === 0 && Number.isFinite(modelFidelity)
-      ? clamp(Math.round(modelFidelity), 0, 100)
-      : computed
-  const ok = fresh
-    ? unknown.length === 0
-    : raw['ok'] === undefined
-      ? unknown.length === 0 && covered > 0
-      : Boolean(raw['ok']) && unknown.length === 0
-  // 原典这一侧的数字由本地证据生成，免得「忠实度 72」配一句「对上了 2/3」自相矛盾
-  const note = fresh
-    ? s(raw['note']).slice(0, 160) || '这条岔路原书没有写过，只核了人物有没有走样。'
-    : ok
-      ? `本场把原典 ${ctx.mustEvents.length} 处关键事件都演到了。`
-      : `只演到 ${covered}/${total} 处原典事件，其余还需补上。`
-  return { ok, fidelity, note, quote: ctx.quote, issues }
-}
-
 export function coerceIssues(raw: Record<string, unknown>): Issue[] {
   const arr = Array.isArray(raw) ? raw : list(raw['issues'])
   return arr
@@ -627,87 +526,6 @@ export function coerceIssues(raw: Record<string, unknown>): Issue[] {
 }
 
 /* ─────────────────────────── 运行时 ─────────────────────────── */
-
-export interface DirectorOut {
-  intent: string
-  tone: string
-  transition: { to: string | null; reason: string }
-  activatedNpcIds: string[]
-  check: { stat: string; dc: number; reason: string } | null
-  stakes: string
-  suggestions: string[]
-}
-
-export function coerceDirector(raw: Record<string, unknown>, validSceneIds: Set<string>, validCharIds: Set<string>): DirectorOut | null {
-  const intent = s(raw['intent'])
-  if (!intent && !s(raw['tone']) && !s(raw['stakes'])) return null
-  const tr = rec(raw['transition'])
-  const to = s(tr['to'])
-  const checkRaw = raw['check']
-  const checkObj = checkRaw && typeof checkRaw === 'object' ? rec(checkRaw) : null
-  const stat = checkObj ? s(checkObj['stat']) : ''
-  return {
-    intent: intent.slice(0, 12) || '行动',
-    tone: s(raw['tone']).slice(0, 8) || '克制',
-    transition: { to: validSceneIds.has(to) ? to : null, reason: s(tr['reason']).slice(0, 160) },
-    activatedNpcIds: strList(raw['activatedNpcIds'], 3).filter((id) => validCharIds.has(id)),
-    check:
-      checkObj && Object.keys(checkObj).length
-        ? {
-            stat: DEFAULT_CHECK_STATS.has(stat) ? stat : 'insight',
-            dc: clamp(Math.round(n(checkObj['dc'], 12)), 6, 20),
-            reason: s(checkObj['reason']).slice(0, 120),
-          }
-        : null,
-    stakes: s(raw['stakes']).slice(0, 160),
-    suggestions: strList(raw['suggestions'], 4).filter((v) => v.length >= 2),
-  }
-}
-
-/** 台词本身不该再套一层引号——气泡与界面会加，模型常常自带，统一剥掉。 */
-function unfence(line: string): string {
-  let out = line.trim()
-  const pairs: Array<[string, string]> = [
-    ['「', '」'],
-    ['“', '”'],
-    ['"', '"'],
-    ['『', '』'],
-    ["'", "'"],
-  ]
-  let changed = true
-  while (changed && out.length > 2) {
-    changed = false
-    for (const [open, close] of pairs) {
-      if (out.startsWith(open) && out.endsWith(close)) {
-        out = out.slice(open.length, out.length - close.length).trim()
-        changed = true
-      }
-    }
-  }
-  return out
-}
-
-export function coerceNpc(raw: Record<string, unknown>): NpcLine | null {
-  const line = unfence(s(raw['line']))
-  if (!line) return null
-  return {
-    characterId: s(raw['characterId']),
-    name: s(raw['name']).slice(0, 24) || '对方',
-    line: line.slice(0, 300),
-    action: s(raw['action']).slice(0, 60) || undefined,
-    mood: s(raw['mood']).slice(0, 8) || undefined,
-  }
-}
-
-/** 一次多角色合演：接受 {lines:[...]}、单个 NpcLine 或数组。 */
-export function coerceNpcList(raw: Record<string, unknown>): NpcLine[] | null {
-  const candidates: unknown[] = Array.isArray(raw) ? raw : Array.isArray(raw['lines']) ? (raw['lines'] as unknown[]) : [raw]
-  const out = candidates
-    .map((c) => coerceNpc(rec(c)))
-    .filter((c): c is NpcLine => Boolean(c))
-    .slice(0, 4)
-  return out.length ? out : null
-}
 
 export function coerceDelta(raw: Record<string, unknown>): StateDelta {
   const delta: StateDelta = {}
@@ -764,36 +582,3 @@ export function coerceDelta(raw: Record<string, unknown>): StateDelta {
   return delta
 }
 
-export function coerceHooks(raw: Record<string, unknown>): string[] {
-  const arr = Array.isArray(raw) ? raw : list(raw['hooks'])
-  return strList(arr, 3).map((x) => x.slice(0, 80))
-}
-
-export function coerceChoices(raw: Record<string, unknown>): Choice[] {
-  const arr = Array.isArray(raw) ? raw : list(raw['choices'])
-  return arr
-    .map((c, i) => rec(c))
-    .map((c, i) => ({
-      id: s(c['id']) || `choice_${i + 1}`,
-      text: s(c['text']).slice(0, 60),
-      intent: s(c['intent']).slice(0, 12),
-    }))
-    .filter((c) => c.text)
-    .slice(0, 4)
-}
-
-export function coerceCheck(raw: Record<string, unknown>): CheckOutcome | null {
-  const stat = s(raw['stat'])
-  if (!stat) return null
-  return {
-    stat,
-    label: s(raw['label']).slice(0, 8) || stat,
-    roll: Math.round(n(raw['roll'], 0)),
-    dc: Math.round(n(raw['dc'], 12)),
-    total: Math.round(n(raw['total'], 0)),
-    success: Boolean(raw['success']),
-    note: s(raw['note']).slice(0, 160),
-  }
-}
-
-/** 把 WorldBible 与 Blueprint 的一致性再兜一遍。 */

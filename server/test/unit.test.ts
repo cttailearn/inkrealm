@@ -5,7 +5,9 @@ import { parseJsonLoose, extractBalanced, asStringArray } from '../src/util/json
 import { splitNovel } from '../src/pipeline/chapters.ts'
 import { analyzeNovel } from '../src/llm/local/analyze.ts'
 import { generateLocal } from '../src/llm/local/engine.ts'
-import { coerceCast, coerceLevel, coerceDelta, coerceCanon, coerceScene } from '../src/pipeline/coerce.ts'
+import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
+import { attachPassages } from '../src/pipeline/passage.ts'
+import { playTurn, PlayError } from '../src/game/play.ts'
 import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
 
 /* ───────────── JSON 修复 ───────────── */
@@ -93,23 +95,9 @@ test('generateLocal：同一本小说编译结果稳定（确定性）', () => {
   assert.equal(generateLocal(payload), generateLocal(payload))
 })
 
-test('generateLocal：narrate 不复述台词，只给散文', () => {
-  const text = generateLocal(
-    JSON.stringify({
-      task: 'narrate',
-      title: '烛龙引',
-      turn: 3,
-      playerInput: '我推开观星台的门，把灯举过头顶',
-      scene: { title: '雾里钟声', atmosphere: '安静', objective: '找到那样东西' },
-      world: { genre: ['悬疑志怪'] },
-      npcs: [{ name: '徐婆婆', line: '跟我来', action: '往后退了半步' }],
-      state: { stats: {}, clocks: {}, inventory: [], flags: {}, relations: {}, agenda: [], foreshadow: [], visitedScenes: [] },
-      verbosity: 'normal',
-    }),
-  )
-  assert.ok(text.includes('你推开观星台的门'))
-  assert.ok(!text.includes('跟我来'), '叙事不应重复气泡里的台词')
-  assert.ok(text.split('\n\n').length >= 2)
+test('generateLocal：游玩期的旧任务已经不存在，不再有 narrate/direct 这类生成器', () => {
+  assert.equal(generateLocal(JSON.stringify({ task: 'narrate', title: '烛龙引' })), '……')
+  assert.equal(generateLocal(JSON.stringify({ task: 'direct', playerInput: '往里走' })), '……')
 })
 
 /* ───────────── 校验层 ───────────── */
@@ -186,6 +174,22 @@ function tinyWorld() {
         stats: { 武略: 6, 心性: 5, 识见: 7, 机变: 4 },
         hue: 200,
       },
+      {
+        id: 'char_2',
+        name: '徐婆婆',
+        aliases: [],
+        role: 'ally' as const,
+        title: '守钟人',
+        age: '',
+        appearance: '',
+        personality: { traits: [], values: [], fears: [], voice: '' },
+        motivation: '',
+        secret: '',
+        relationships: [],
+        arc: { start: '', turn: '', end: '' },
+        stats: { 武略: 2, 心性: 7, 识见: 5, 机变: 3 },
+        hue: 40,
+      },
     ],
     locations: [{ id: 'loc_1', name: '观星台', region: '', desc: '', atmosphere: '', connections: [], danger: 1, tags: [] }],
     items: [],
@@ -203,12 +207,14 @@ function tinyWorld() {
         atmosphere: '',
         mustEvents: ['钟响了十七下', '徐婆婆没有说话'],
         beats: [],
+        passage: ['钟响了十七下。雾从台阶底下漫上来，把灯罩啃掉一圈。', '徐婆婆没有说话，只把手往袖子里收了收。'],
+        lines: [{ characterId: 'char_1', name: '徐婆婆', line: '别往上看。' }],
         participants: ['char_1'],
         objective: '找到那样东西',
         exits: [{ to: 's2', label: '往深处走' }],
         branches: [
           { id: 'br_1', text: '跟着钟声走', intent: '追声', kind: 'canon' as const, to: 's2', covers: [0] },
-          { id: 'br_2', text: '盯住婆婆的袖口', intent: '试探', kind: 'secret' as const, to: null, covers: [1], requires: { stat: 'insight', min: 12 } },
+          { id: 'br_2', text: '盯住婆婆的袖口', intent: '试探', kind: 'secret' as const, to: 's2', covers: [1], requires: { stat: 'insight', min: 12 } },
         ],
       },
       {
@@ -220,6 +226,8 @@ function tinyWorld() {
         atmosphere: '',
         mustEvents: ['船已经离岸'],
         beats: [],
+        passage: ['船已经离岸。缆绳还在水里晃，晃出一个很轻的圈。'],
+        lines: [],
         participants: [],
         objective: '',
         exits: [{ to: 's1', label: '回去' }],
@@ -326,58 +334,63 @@ test('requirementGap：属性不足给出可读理由，够则放行', () => {
   assert.equal(requirementGap(state, undefined), null)
 })
 
-test('coerceCanon：叙事没碰到原典事件就判为不忠实', () => {
-  const verdict = coerceCanon(
-    {},
-    { quote: '钟响了十七下。', mustEvents: ['钟响了十七下'], narration: '雾散了，你往回走。', names: ['沈砚'], places: [] },
-  )
-  assert.equal(verdict.ok, false)
-  assert.ok(verdict.fidelity < 70, `fidelity=${verdict.fidelity}`)
-  assert.equal(verdict.quote, '钟响了十七下。')
+
+/* ───────────── 原文装订与纯逻辑游玩 ───────────── */
+
+test('attachPassages：按章把原文段落装进每一场，并抽出原文对白', () => {
+  const { bible, blueprint } = tinyWorld()
+  const chapters = [
+    { index: 1, title: '第一章 雾里钟声', text: '雾从台阶底下漫上来。\n\n徐婆婆说：「别往上看。」\n\n钟响了十七下。' },
+    { index: 2, title: '第二章 夜渡', text: '船已经离岸。\n\n有人在船头叫了一声，但你没有听清。' },
+  ]
+  const stats = attachPassages(blueprint as never, chapters as never, bible.characters as never)
+  assert.equal(stats.scenes, 2)
+  assert.ok(stats.paragraphs >= 3, `paragraphs=${stats.paragraphs}`)
+  assert.ok(stats.lines >= 1, `lines=${stats.lines}`)
+  assert.ok(blueprint.scenes[0]!.passage.length > 0)
+  assert.ok(blueprint.scenes[0]!.passage.every((p) => !p.startsWith('第')), '章节标题不应进入正文')
+  assert.equal(blueprint.scenes[0]!.lines[0]!.line, '别往上看。')
 })
 
-test('coerceCanon：人物表以外的名字会被抓出来', () => {
-  const verdict = coerceCanon(
-    {},
-    {
-      quote: '',
-      mustEvents: ['钟响了十七下'],
-      narration: '钟响了十七下。柳无咎说：「走。」',
-      names: ['沈砚', '徐婆婆'],
-      places: [],
-    },
-  )
-  assert.equal(verdict.ok, false)
-  assert.ok(verdict.issues.some((x) => x.includes('柳无咎')), verdict.issues.join('|'))
+test('playTurn：点一个选项只翻页与结算，正文就是这一场的原文', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  const session = {
+    id: 'sess_1',
+    projectId: 'p_1',
+    state,
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const res = playTurn({ session: session as never, bible: bible as never, blueprint: blueprint as never, choiceId: 'br_1' })
+  assert.equal(res.state.sceneId, 's2')
+  assert.equal(res.state.turn, 1)
+  assert.equal(res.record.passage[0], '船已经离岸。缆绳还在水里晃，晃出一个很轻的圈。')
+  assert.equal(res.record.narration, res.record.passage.join('\n\n'))
+  assert.equal(res.record.choiceText, '跟着钟声走')
+  assert.equal(session.turns.length, 1)
+  assert.equal(session.turns[0]!.id, res.record.id)
+  assert.equal(res.record.choices[0]!.id, 'br_3')
 })
 
-test('coerceCanon：对得上时给出高忠实度', () => {
-  const verdict = coerceCanon(
-    {},
-    {
-      quote: '',
-      mustEvents: ['钟响了十七下', '徐婆婆没有说话'],
-      narration: '钟响了十七下。徐婆婆没有说话，只把头低下去。',
-      names: ['沈砚', '徐婆婆'],
-      places: [],
-    },
+test('playTurn：走不通的选项给出可读错误，而不是把存档写坏', () => {
+  const { bible, blueprint } = tinyWorld()
+  const session = {
+    id: 'sess_2',
+    projectId: 'p_1',
+    state: initState(bible as never, blueprint as never),
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  assert.throws(
+    () => playTurn({ session: session as never, bible: bible as never, blueprint: blueprint as never, choiceId: 'br_2' }),
+    (err: unknown) => err instanceof PlayError && /走不通/.test((err as Error).message),
   )
-  assert.equal(verdict.ok, true)
-  assert.ok(verdict.fidelity > 70, `fidelity=${verdict.fidelity}`)
-})
-
-test('coerceScene：场景铸形师的产出能补成一场可玩的戏', () => {
-  const scene = coerceScene({
-    scene: {
-      title: '门后',
-      summary: '门后是一段没有灯的走廊。',
-      mustEvents: ['你推门进去'],
-      branches: [{ id: 'b1', text: '继续往里走', kind: 'side', to: null }],
-    },
-  })
-  assert.ok(scene)
-  assert.equal(scene!.title, '门后')
-  assert.equal(scene!.mustEvents.length, 1)
-  assert.equal(scene!.branches[0]!.id, 'b1')
-  assert.equal(coerceScene({}), null)
+  assert.throws(
+    () => playTurn({ session: session as never, bible: bible as never, blueprint: blueprint as never, choiceId: 'nope' }),
+    (err: unknown) => err instanceof PlayError && /不在当前场景/.test((err as Error).message),
+  )
+  assert.equal(session.turns.length, 0)
 })

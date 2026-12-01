@@ -604,9 +604,10 @@ a { color: var(--gold); }
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.07);
-  color: var(--ink-dim);
+  color: var(--ink);
   font-family: var(--serif);
-  font-size: 13.6px;
+  font-size: 14.4px;
+  line-height: 1.6;
   cursor: pointer;
   transition:
     background 0.16s ease,
@@ -782,3 +783,37 @@ a { color: var(--gold); }
 .action-echo.pick b {
   color: var(--gold);
 }
+
+/* ── AVG 原文段落 ── */
+.passage { margin: 6px 0 2px; }
+.passage .narration { margin: 0 0 14px; }
+.passage .narration:last-child { margin-bottom: 6px; }
+.narration.hook { color: var(--ink); font-size: 17px; }
+.npc-wrap { margin: 0 0 16px; display: grid; gap: 8px; }
+.npc-name { color: var(--gold); margin-right: 8px; font-family: var(--serif); }
+.npc-action { color: var(--muted); margin-right: 8px; font-size: 12.5px; }
+.npc-say { color: var(--ink-dim); font-family: var(--serif); }
+.delta-line { margin-top: 12px; font-size: 12px; letter-spacing: .4px; color: var(--muted); }
+.row-inline { display: inline-flex; align-items: center; gap: 10px; }
+.note-block { margin-top: 18px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(211,168,106,.18); background: rgba(211,168,106,.05); font-size: 12.6px; line-height: 1.85; color: var(--muted); }
+.chip em { font-style: normal; color: var(--muted); margin-left: 6px; font-size: 11px; }
+.ending-kind { font-size: 11px; letter-spacing: 2.4px; color: var(--gold); text-transform: uppercase; }
+
+/* 继续读：原文分屏，读完才给选项 */
+.read-on{width:100%;justify-content:center;padding:11px 16px;font-size:13.5px;letter-spacing:.04em}
+
+/* 游玩页：整页锁一屏，三栏各自滚动，读长文时左右栏不会跟着空掉 */
+.game-page{padding:0;max-width:none;width:100%;height:calc(100vh - 60px);overflow:hidden}
+.game-page .table{height:100%}
+.game-page .table-col{overflow:hidden}
+.game-page .side-scroll{height:100%}
+.game-page .story{height:100%}
+.turn-head{display:flex;align-items:baseline;gap:10px}
+/* 正文里没出现过的对白提示 */
+.say-wrap{margin:14px 0 0;display:grid;gap:5px}
+.say-line{display:flex;gap:8px;align-items:baseline;font-family:var(--serif);font-size:14px;color:var(--ink-dim)}
+.say-name{color:var(--gold);white-space:nowrap;font-size:12.5px;letter-spacing:.06em}
+
+/* 开场那一行是编译时写的「钩子」，不是原文——标出来，别和正文混在一起 */
+.hook-line{margin:0 0 14px;line-height:1.9;display:flex;gap:10px;align-items:baseline}
+.hook-label{flex:none;font-size:10.5px;letter-spacing:.16em;color:var(--gold);border:1px solid rgba(211,168,106,.28);border-radius:999px;padding:1px 7px;transform:translateY(-1px)}

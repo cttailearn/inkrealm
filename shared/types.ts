@@ -30,6 +30,8 @@ export interface ProjectMeta {
   logline?: string
   /** 有存档可直接续玩 */
   hasSave: boolean
+  /** 用户提出的改编要求；为空表示一字不改地照原文生成 */
+  adaptation?: string
   error?: string
 }
 
@@ -176,15 +178,14 @@ export interface BranchRequirement {
 }
 
 /**
- * 分支选项。to 为 null 表示「待展开」——第一次被选中时由场景铸形师现场写出一场，
- * 写进蓝图并落盘，之后再选就走同一场。
+ * 一个选项。编译期就把 to 全部定好——游玩时不生成任何新场景，也不调用模型。
  */
 export interface Branch {
   id: string
   text: string
   intent: string
   kind: 'canon' | 'side' | 'secret' | 'leave'
-  to: string | null
+  to: string
   requires?: BranchRequirement
   check?: { stat: string; dc: number }
   effects?: StateDelta
@@ -216,7 +217,11 @@ export interface Scene {
   mustEvents: string[]
   /** 原文出处：第几章、章名、原句 */
   sourceRef?: SourceRef
-  /** AVG 选项 */
+  /** 这一场呈现的原文段落（逐段，未经模型改写） */
+  passage: string[]
+  /** 从原文里抽出来的对白（说话人 + 原句） */
+  lines: NpcLine[]
+  /** AVG 选项（编译期全部定好目标） */
   branches: Branch[]
 }
 
@@ -246,8 +251,6 @@ export interface Choice {
   locked?: boolean
   hint?: string
   check?: { stat: string; label: string; dc: number }
-  /** null 表示选了才会现场生成一段新剧情 */
-  fresh?: boolean
 }
 
 export interface Blueprint {
@@ -307,8 +310,6 @@ export interface GameState {
   agenda: string[]
   foreshadow: string[]
   visitedScenes: string[]
-  /** 每一场复现了原典里的哪几件事 */
-  covered: Record<string, number[]>
   endingId?: string
 }
 
@@ -328,17 +329,6 @@ export interface CheckOutcome {
   total: number
   success: boolean
   note: string
-}
-
-/** 原典校书人的判定：这段叙事是否还对得起原著。 */
-export interface CanonVerdict {
-  ok: boolean
-  /** 0–100，与原典的贴合度 */
-  fidelity: number
-  note: string
-  /** 这一场的原文句子 */
-  quote: string
-  issues: string[]
 }
 
 export interface StateDelta {
@@ -367,7 +357,7 @@ export interface AgentTrace {
   ok: boolean
 }
 
-/** 参与调度的智能体标识 */
+/** 参与编译的智能体标识；游玩期不调用任何智能体 */
 export type AgentKey =
   | 'compiler'
   | 'splitter'
@@ -375,24 +365,19 @@ export type AgentKey =
   | 'castforge'
   | 'cartographer'
   | 'levelwright'
+  | 'adapter'
   | 'arbiter'
-  | 'scenesmith'
-  | 'director'
-  | 'actor'
-  | 'narrator'
-  | 'archivist'
-  | 'guard'
-  | 'foreseer'
-
 
 export interface TurnRecord {
   id: string
   turn: number
   at: string
-  playerInput: string
-  /** 这一回合点了哪个分支 */
-  branchId?: string
-  branchText?: string
+  /** 这一回合点了哪个选项 */
+  choiceId?: string
+  choiceText?: string
+  /** 这一场呈现的原文段落 */
+  passage: string[]
+  /** passage 的整段文本，便于直接渲染 */
   narration: string
   npcs: NpcLine[]
   check?: CheckOutcome
@@ -400,9 +385,6 @@ export interface TurnRecord {
   choices: Choice[]
   sceneBefore: string
   sceneAfter: string
-  trace: AgentTrace[]
-  canon?: CanonVerdict
-  usage: { input: number; output: number; ms: number; model: string }
 }
 
 export interface SessionData {
@@ -456,18 +438,27 @@ export type CompileEvent =
   | { type: 'done'; meta: ProjectMeta }
   | { type: 'error'; message: string }
 
-export type TurnEvent =
-  | { type: 'phase'; phase: string; label: string; status: 'start' | 'done'; ms?: number }
-  | { type: 'trace'; trace: AgentTrace }
-  | { type: 'npc'; npc: NpcLine }
-  | { type: 'token'; text: string }
-  | { type: 'check'; check: CheckOutcome }
-  | { type: 'scene'; sceneId: string; title: string; locationId: string; actId: string; fresh?: boolean }
-  | { type: 'state'; state: GameState }
-  | { type: 'choices'; choices: Choice[] }
-  | { type: 'canon'; canon: CanonVerdict }
-  | { type: 'done'; record: TurnRecord; ending?: Ending }
-  | { type: 'error'; message: string }
+/* ─────────────────────────── 接口返回 ─────────────────────────── */
+
+/** 一次选择之后服务端返回的完整回合结果（纯计算，无模型调用） */
+export interface TurnResponse {
+  record: TurnRecord
+  state: GameState
+  ending?: Ending
+}
+
+/** 开局信息 */
+export interface OpeningInfo {
+  title: string
+  situation: string
+  hook: string
+  sceneId: string
+  locationId: string
+  actId: string
+  passage: string[]
+  lines: NpcLine[]
+  choices: Choice[]
+}
 
 /* ─────────────────────────── 常量 ─────────────────────────── */
 
@@ -479,6 +470,8 @@ export const STEP_LABELS: Record<string, string> = {
   cast: '人物铸形',
   plot: '情节测绘',
   level: '关卡设计',
+  passage: '原文装订',
+  adapt: '原文校订',
   validate: '因果校验',
   assemble: '蓝图装订',
 }
@@ -490,14 +483,8 @@ export const AGENT_NAMES: Record<string, string> = {
   castforge: '人物铸形师',
   cartographer: '情节测绘师',
   levelwright: '关卡设计师',
+  adapter: '原文校订者',
   arbiter: '因果校验官',
-  scenesmith: '场景铸形师',
-  director: '司命',
-  actor: '角色演员',
-  narrator: '叙事者',
-  archivist: '史官',
-  guard: '原典校书人',
-  foreseer: '伏笔官',
 }
 
 export const BRANCH_KIND_LABELS: Record<Branch['kind'], string> = {

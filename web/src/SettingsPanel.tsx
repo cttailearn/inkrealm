@@ -18,8 +18,6 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
   const [apiKey, setApiKey] = useState('')
   const [baseUrl, setBaseUrl] = useState(s.baseUrl)
   const [temperature, setTemperature] = useState(s.temperature)
-  const [speed, setSpeed] = useState<Settings['speed']>(s.speed)
-  const [verbosity, setVerbosity] = useState<Settings['verbosity']>(s.verbosity)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -38,7 +36,7 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
     setBusy(true)
     setError('')
     try {
-      const patch: Partial<Settings> = { provider, model, baseUrl, temperature, speed, verbosity }
+      const patch: Partial<Settings> = { provider, model, baseUrl, temperature }
       if (apiKey.trim()) patch.apiKey = apiKey.trim()
       const next = await postJson<SettingsPayload>('/api/settings', patch)
       onSaved(next)
@@ -53,7 +51,7 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
   return (
     <Modal
       title="接入模型"
-      hint="墨境用 @earendil-works/pi-ai 统一接入各家模型。默认的「墨境本地引擎」不需要密钥，可以离线把整本书编译、游玩一遍；填入任意一家的密钥即可切换到真模型。"
+      hint="墨境用 @earendil-works/pi-ai 统一接入各家模型——但只在编译期用一次。默认的「墨境本地引擎」不需要密钥，可以完全离线把整本书编译成一部游戏；填入任意一家的密钥，编译时的世界与选项推断会更贴合原著。"
       onClose={onClose}
       footer={
         <>
@@ -144,35 +142,12 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
           onChange={(e) => setTemperature(Number(e.target.value))}
           style={{ accentColor: '#d3a86a' }}
         />
-        <span className="sub">低一点更忠实于原著，高一点更像现场即兴。</span>
+        <span className="sub">只影响老书编译时对世界与选项的推断；正文段落始终是小说原文。</span>
       </div>
 
-      <div className="row2">
-        <div className="field">
-          <label>演绎密度</label>
-          <div className="switch">
-            <button className={speed === 'fast' ? 'on' : ''} onClick={() => setSpeed('fast')}>
-              精简（少调用）
-            </button>
-            <button className={speed === 'full' ? 'on' : ''} onClick={() => setSpeed('full')}>
-              完整（多智能体）
-            </button>
-          </div>
-        </div>
-        <div className="field">
-          <label>叙事长度</label>
-          <div className="switch">
-            <button className={verbosity === 'brief' ? 'on' : ''} onClick={() => setVerbosity('brief')}>
-              短
-            </button>
-            <button className={verbosity === 'normal' ? 'on' : ''} onClick={() => setVerbosity('normal')}>
-              中
-            </button>
-            <button className={verbosity === 'rich' ? 'on' : ''} onClick={() => setVerbosity('rich')}>
-              长
-            </button>
-          </div>
-        </div>
+      <div className="note-block">
+        模型只在**编译期**用一次：读完小说，定下世界、人物、场景与每个选项的走向，然后落盘。
+        之后游玩时没有任何模型调用——你点一个选项，只是翻到下一页原文。所以一部编译好的书可以永久离线游玩。
       </div>
 
       {error ? <p className="cinnabar" style={{ fontSize: 13 }}>{error}</p> : null}

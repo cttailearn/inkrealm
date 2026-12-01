@@ -1,25 +1,23 @@
 /**
  * HTTP 接口
  *
- * 两组流式接口最重要：
+ * 只有编译是流式的（智能体一步步把小说做成游戏）：
  *   GET  /api/projects/:id/compile              编译过程（CompileEvent）
- *   POST /api/projects/:id/sessions/:sid/turn   一个回合（TurnEvent）
- * 其余都是普通 JSON。前端只依赖这些，不关心智能体内部怎么分工。
+ * 游玩期全部是普通 JSON：一次选择 → 判定 → 结算 → 翻到下一场原文，不调用任何模型。
  */
 
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type {
   CompileEvent,
-  GameState,
   ProjectMeta,
   ProviderInfo,
   SessionData,
   Settings,
-  TurnEvent,
+  TurnResponse,
 } from '../../../shared/types.ts'
 import { runCompile } from '../pipeline/compile.ts'
-import { runTurn } from '../game/turn.ts'
+import { PlayError, playTurn } from '../game/play.ts'
 import { branchChoices, initState } from '../game/engine.ts'
 import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
@@ -103,9 +101,11 @@ interface NewProjectBody {
   title?: string
   author?: string
   text?: string
+  /** 复核要求：为空即一字不改地照原文生成 */
+  adaptation?: string
 }
 
-function createProject(title: string, author: string, text: string): ProjectMeta {
+function createProject(title: string, author: string, text: string, adaptation = ''): ProjectMeta {
   const id = newId('proj')
   ensureProject(id)
   writeNovel(id, text)
@@ -120,6 +120,7 @@ function createProject(title: string, author: string, text: string): ProjectMeta
     glyph: (title || '书').trim().charAt(0) || '书',
     stats: { sourceChars: text.replace(/\s+/g, '').length, chapters: 0, scenes: 0, characters: 0, turns: 0 },
     hasSave: false,
+    ...(adaptation.trim() ? { adaptation: adaptation.trim().slice(0, 400) } : {}),
   }
   writeMeta(meta)
   return meta
@@ -131,7 +132,7 @@ api.post('/projects', async (c) => {
   if (text.length < 300) {
     return c.json({ error: '原文太短了：至少需要 300 字才能编译成一部可玩的文字游戏。' }, 400)
   }
-  const meta = createProject((body.title ?? '').trim(), (body.author ?? '').trim(), text)
+  const meta = createProject((body.title ?? '').trim(), (body.author ?? '').trim(), text, body.adaptation ?? '')
   return c.json({ project: meta })
 })
 
@@ -233,6 +234,8 @@ api.post('/projects/:id/sessions', (c) => {
       sceneId: session.state.sceneId,
       locationId: session.state.locationId,
       actId: session.state.actId,
+      passage: opening?.passage ?? [],
+      lines: opening?.lines ?? [],
       choices: starters,
     },
   })
@@ -254,46 +257,23 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
   if (!meta || !bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
   if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
 
-  const body = (await c.req.json().catch(() => ({}))) as { input?: string; choiceId?: string }
+  const body = (await c.req.json().catch(() => ({}))) as { choiceId?: string }
   const choiceId = (body.choiceId ?? '').trim()
-  const input = (body.input ?? '').trim()
-  if (!choiceId && !input) return c.json({ error: '请先选一个选项，或写下你要做的事' }, 400)
+  if (!choiceId) return c.json({ error: '请选一个选项' }, 400)
 
-  const settings = getSettings()
-
-  return streamSSE(c, async (stream) => {
-    const emit = (event: TurnEvent) => {
-      void stream.writeSSE({ data: JSON.stringify(event) }).catch(() => {})
-    }
-    try {
-      const result = await runTurn({
-        session,
-        bible,
-        blueprint,
-        settings,
-        ...(choiceId ? { choiceId } : {}),
-        input,
-        emit,
-        signal: c.req.raw.signal,
-      })
-      // 玩家选了「原著没写到这里」的岔路，这一场是刚长出来的，要落盘
-      if (result.blueprintChanged) writeBlueprint(projectId, blueprint)
-      const next: SessionData = {
-        ...session,
-        state: result.state as GameState,
-        turns: [...session.turns, result.record],
-        updatedAt: nowIso(),
-      }
-      writeSession(next)
-      writeMeta({
-        ...meta,
-        hasSave: true,
-        updatedAt: nowIso(),
-        stats: { ...meta.stats, turns: next.turns.length, scenes: blueprint.scenes.length },
-      })
-    } catch (err) {
-      emit({ type: 'error', message: truncate(err instanceof Error ? err.message : String(err), 400) })
-    }
-    await stream.writeSSE({ data: '[done]' }).catch(() => {})
-  })
+  // 游玩期不调用任何模型：判定、结算、翻到下一场的原文，全在本地完成
+  try {
+    const result = playTurn({ session, bible, blueprint, choiceId })
+    writeSession(session)
+    writeMeta({
+      ...meta,
+      hasSave: true,
+      updatedAt: nowIso(),
+      stats: { ...meta.stats, turns: session.turns.length },
+    })
+    return c.json(result satisfies TurnResponse)
+  } catch (err) {
+    if (err instanceof PlayError) return c.json({ error: err.message }, 400)
+    return c.json({ error: truncate(err instanceof Error ? err.message : String(err), 400) }, 500)
+  }
 })

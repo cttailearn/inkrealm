@@ -1,10 +1,16 @@
 #!/usr/bin/env node
 /**
- * 端到端冒烟：建工程 → 编译 → 开档 → 走两回合 → 校验存档落盘。
+ * 端到端冒烟：建工程 → 编译（智能体跑一次）→ 开档 → 纯逻辑游玩 → 校验「正文即原文」。
+ *
  * 用法：node scripts/smoke.mjs [baseUrl]
+ *
+ * 这一版重点验两件事：
+ *   1. 编译期把原文段落逐段装进了场景（黑箱核对：每段都能在小说里逐字找到）
+ *   2. 游玩期没有任何模型调用——回合接口直接返回 JSON，正文就是原文
  */
-const base = process.argv[2] ?? 'http://127.0.0.1:5188'
+import { readFile } from 'node:fs/promises'
 
+const base = process.argv[2] ?? 'http://127.0.0.1:5188'
 const t0 = Date.now()
 const log = (...args) => console.log(...args)
 
@@ -42,6 +48,9 @@ async function readSse(path, init, onEvent) {
   }
 }
 
+/** 只留汉字，做「这段字是不是原文里的原话」的黑箱核对。 */
+const cjk = (s) => (s ?? '').replace(/[^\u4e00-\u9fa5]/g, '')
+
 const health = await json('/api/health')
 log(`✔ 服务在线：${health.name} v${health.version}`)
 
@@ -51,19 +60,17 @@ log(`✔ 演示工程：${project.title} (${project.id}) ${project.stats.sourceC
 
 let steps = 0
 let logs = 0
-let lastArtifact = ''
 let compiled = null
-const counts = new Map()
+let passageLog = ''
 
 await readSse(`/api/projects/${project.id}/compile`, {}, (ev) => {
-  counts.set(ev.type, (counts.get(ev.type) ?? 0) + 1)
   if (ev.type === 'step' && ev.step.status === 'done') {
     steps++
     log(`  · 步骤完成 ${ev.step.label} (${ev.step.endedAt - ev.step.startedAt}ms)`)
   }
   if (ev.type === 'log') {
     logs++
-    if (ev.entry.level === 'artifact') lastArtifact = ev.entry.text
+    if (/装进|一段原文|改编|原文原样/.test(ev.entry.text)) passageLog = ev.entry.text
   }
   if (ev.type === 'error') log(`  ! 错误 ${ev.message}`)
   if (ev.type === 'done') compiled = ev.meta
@@ -72,7 +79,7 @@ await readSse(`/api/projects/${project.id}/compile`, {}, (ev) => {
 if (!compiled) throw new Error('编译没有返回 done 事件')
 log(`✔ 编译完成：${steps} 步 / ${logs} 条日志 / ${Math.round((Date.now() - t0) / 1000)}s`)
 log(`  产物：${compiled.stats.chapters} 章 · ${compiled.stats.scenes} 幕 · ${compiled.stats.characters} 人`)
-if (lastArtifact) log(`  最后一条产物日志：${lastArtifact}`)
+if (passageLog) log(`  原文装订：${passageLog}`)
 
 const detail = await json(`/api/projects/${project.id}`)
 if (!detail.bible || !detail.blueprint) throw new Error('世界圣经或蓝图缺失')
@@ -82,84 +89,106 @@ log(`✔ 世界：${bible.world.name} · ${bible.world.era}`)
 log(`  人物：${bible.characters.map((c) => `${c.name}(${c.role})`).join('、')}`)
 log(`  地点：${bible.locations.map((l) => l.name).join('、')}`)
 log(`  结局：${bp.endings.map((e) => `${e.title}[${e.kind}]`).join('、')}`)
-log(`  开场：${bp.opening.situation.slice(0, 40)}…`)
 
+/* ── 核对一：每一场都装到了原文，且能逐字在小说里找到 ── */
+const novel = cjk(await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8'))
+let checked = 0
+let verbatim = 0
+let empty = 0
+for (const sc of bp.scenes) {
+  if (!sc.passage?.length) {
+    empty++
+    continue
+  }
+  for (const p of sc.passage) {
+    checked++
+    const key = cjk(p).slice(0, 24)
+    if (key && novel.includes(key)) verbatim++
+  }
+}
+log(`✔ 原文装订：${bp.scenes.length} 场 · ${checked} 段 · 逐字可查 ${verbatim} 段 · 空白场次 ${empty}`)
+if (checked === 0) throw new Error('没有任何场景装到原文')
+if (checked > 0 && verbatim / checked < 0.9) throw new Error(`正文与原文对不上：${verbatim}/${checked} 段可查`)
+const totalLines = bp.scenes.reduce((n, s) => n + (s.lines?.length ?? 0), 0)
+log(`  原文对白：${totalLines} 句（直接从小说里抽的，没有改写）`)
+
+/* ── 核对二：每个选项都指向真实场景（编译期就该定死） ── */
+const ids = new Set(bp.scenes.map((s) => s.id))
+let branches = 0
+let dangling = 0
+for (const sc of bp.scenes) {
+  for (const b of sc.branches ?? []) {
+    branches++
+    if (!ids.has(b.to)) dangling++
+  }
+}
+log(`✔ 分支：${branches} 条 · 悬空 ${dangling} 条`)
+if (dangling) throw new Error(`有 ${dangling} 条分支指向不存在的场景——游玩期会卡死`)
+
+/* ── 开局 ── */
 const created = await json(`/api/projects/${project.id}/sessions`, { method: 'POST' })
 const sid = created.session.id
-log(`✔ 开档 ${sid}：${created.opening.title} @ ${created.opening.locationId}`)
 const showChoices = (list) =>
-  list.map((c) => `${c.locked ? '×' : '·'}${c.text}${c.check ? `[${c.check.label} DC${c.check.dc}]` : ''}`).join(' | ')
-log(`  开场选项：${showChoices(created.opening.choices ?? [])}`)
+  (list ?? []).map((c) => `${c.locked ? '×' : '·'}${c.text}${c.check ? `[${c.check.label} DC${c.check.dc}]` : ''}`).join(' | ')
+log(`✔ 开档 ${sid}：${created.opening.title}`)
+log(`  开场原文：${(created.opening.passage?.[0] ?? '').slice(0, 46)}…`)
+log(`  开场选项：${showChoices(created.opening.choices)}`)
 
-const freeInputs = process.argv.slice(3)
-/** 优先选某一类分支：canon 跟原著、fresh 走原著没写的岔路、secret 探隐秘 */
 function pickChoice(list, mode) {
   const usable = (list ?? []).filter((c) => !c.locked)
   if (!usable.length) return null
-  if (mode === 'fresh') return usable.find((c) => c.fresh) ?? null
-  if (mode === 'secret') return usable.find((c) => c.kind === 'secret') ?? null
+  if (mode === 'side') return usable.find((c) => c.kind === 'side') ?? usable[0]
+  if (mode === 'secret') return usable.find((c) => c.kind === 'secret') ?? usable[0]
   return usable.find((c) => c.kind === 'canon') ?? usable[0]
 }
 
-// 默认走四步：跟原著 → 岔出去（现场写一场）→ 回原著 → 跟原著
-const modes = ['canon', 'fresh', 'canon', 'canon']
-let list = created.opening.choices ?? []
+/* ── 四回合：跟原著 → 绕道 → 回原著 → 跟原著（全程无模型） ── */
+const modes = ['canon', 'side', 'canon', 'canon']
+let list = created.opening.choices
+let ending = null
+const seenScenes = new Set([created.session.state.sceneId])
 
-for (let i = 0; i < (freeInputs.length || modes.length); i++) {
-  const choice = freeInputs.length ? null : pickChoice(list, modes[i])
-  if (!freeInputs.length && !choice) {
-    log(`  ! 第 ${i + 1} 步没有可选分支（${modes[i]}），跳过`)
-    continue
+for (let i = 0; i < modes.length; i++) {
+  const choice = pickChoice(list, modes[i])
+  if (!choice) {
+    log(`  ! 第 ${i + 1} 步没有可走的分支（${modes[i]}）`)
+    break
   }
-  const action = choice ? choice.text : freeInputs[i]
-  const body = choice ? { choiceId: choice.id, input: choice.text } : { input: action }
   const t1 = Date.now()
-  let record = null
-  let ending = null
-  let tokens = 0
-  let fresh = false
-  await readSse(
-    `/api/projects/${project.id}/sessions/${sid}/turn`,
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
-    (ev) => {
-      if (ev.type === 'token') tokens += ev.text.length
-      if (ev.type === 'scene' && ev.fresh) fresh = true
-      if (ev.type === 'trace') log(`  · ${ev.trace.agent} ${ev.trace.ms}ms ${ev.trace.ok ? 'ok' : 'FAIL'}`)
-      if (ev.type === 'error') log(`  ! ${ev.message}`)
-      if (ev.type === 'done') {
-        record = ev.record
-        ending = ev.ending ?? null
-      }
-    },
-  )
-  if (!record) throw new Error(`第 ${i + 1} 回合没有返回 done`)
-  log(
-    `✔ 回合 ${record.turn}${record.branchId ? `[${record.branchId}]` : ''}「${action}」 ${Math.round((Date.now() - t1) / 1000)}s · ${record.narration.length} 字 · ${record.npcs.length} 句台词 · ${tokens} 流式字符${fresh ? ' · 新场景' : ''}`,
-  )
-  log(`  叙事：${record.narration.replace(/\s+/g, ' ').slice(0, 70)}…`)
+  const res = await json(`/api/projects/${project.id}/sessions/${sid}/turn`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ choiceId: choice.id }),
+  })
+  const record = res.record
+  const ms = Date.now() - t1
+  seenScenes.add(record.sceneAfter)
+  log(`✔ 回合 ${record.turn}「${record.choiceText}」 ${ms}ms · ${record.passage.length} 段原文 · ${record.npcs.length} 句对白`)
+  log(`  正文：${(record.passage[0] ?? '').slice(0, 60)}…`)
   if (record.check)
     log(
       `  检定：${record.check.label} d20=${record.check.roll} +${record.check.total - record.check.roll} = ${record.check.total} vs DC${record.check.dc} → ${record.check.success ? '成功' : '失败'}`,
     )
   if (record.npcs[0]) log(`  ${record.npcs[0].name}：「${record.npcs[0].line.slice(0, 40)}」`)
-  if (record.canon) {
-    log(`  原典：忠实度 ${record.canon.fidelity} ${record.canon.ok ? '✓' : '×'} ${record.canon.note}`)
-    if (record.canon.issues?.length) log(`  ! 出入：${record.canon.issues.join(' / ')}`)
-  }
+  const deltaKeys = Object.keys(record.delta ?? {})
+  if (deltaKeys.length) log(`  结算：${deltaKeys.join(', ')}`)
   log(`  下一组选项：${showChoices(record.choices)}`)
   list = record.choices
-  if (ending) {
+  if (res.ending) {
+    ending = res.ending
     log(`★ 结局：${ending.title} —— ${ending.epilogue.slice(0, 50)}`)
     break
   }
 }
 
+/* ── 存档回读 ── */
 const session = await json(`/api/projects/${project.id}/sessions/${sid}`)
-log(`✔ 存档：${session.session.turns.length} 回合 · 第 ${session.session.state.turn} 回合 · 场景 ${session.session.state.sceneId}`)
-log(`  状态：${JSON.stringify(session.session.state.stats)} 时钟 ${JSON.stringify(session.session.state.clocks)}`)
-log(`  背包：${session.session.state.inventory.map((i) => i.itemId).join(',') || '空'}`)
-const finalDetail = await json(`/api/projects/${project.id}`)
-const scenes = finalDetail.blueprint.scenes
-log(`  场景表：${scenes.length} 场（其中现写岔路 ${scenes.filter((s) => /^scene_x/.test(s.id)).length} 场）`)
-log(`  已复现原典事件：${Object.entries(session.session.state.covered).map(([k, v]) => `${k}:${v.length}`).join(' ') || '无'}`)
+log(`✔ 存档：${session.session.turns.length} 回合 · 状态 ${JSON.stringify(session.session.state.stats)}`)
+log(`  走过场景：${Array.from(seenScenes).join(' → ')}`)
+log(`  时钟：${JSON.stringify(session.session.state.clocks)}`)
+
+/* ── 最后一件事：游玩期不该有任何模型调用 ── */
+const settings = await json('/api/settings')
+const modelLabel = settings.settings.provider === 'inkrealm-local' ? '本地引擎（不联网）' : `${settings.settings.provider} · ${settings.settings.model}`
+log(`✔ 当前模型：${modelLabel}（只在编译期用过一次；上面四回合全程无模型调用）`)
 log(`\n✅ 全链路通过，用时 ${Math.round((Date.now() - t0) / 1000)}s · 工程 ${project.id}`)

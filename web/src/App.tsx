@@ -98,7 +98,7 @@ export default function App() {
             </span>
             <span className="tag">
               {view.name === 'game'
-                ? '演绎中'
+                ? '游玩中'
                 : compileStage === 'ready'
                   ? '已就绪'
                   : compileStage === 'error'
@@ -115,7 +115,7 @@ export default function App() {
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {booted
               ? local
-                ? '本地演绎引擎 · 无需密钥'
+                ? '本地编译引擎 · 无需密钥'
                 : `${providerName} · ${settings?.settings.model ?? ''}${settings?.hasKey ? '' : ' · 未配置密钥'}`
               : '连接中…'}
           </span>
