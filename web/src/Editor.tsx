@@ -108,6 +108,28 @@ export default function Editor({ projectId, title, onBack, onPlay }: Props) {
 
   const scene = useMemo(() => blueprint?.scenes.find((s) => s.id === sceneId) ?? null, [blueprint, sceneId])
 
+  /* 只有这一场、还没处理的删除提议：删的是原文，必须一条一条让人点头 */
+  const pendingHere = useMemo(
+    () => (blueprint?.omissions ?? []).filter((o) => o.sceneId === sceneId && o.status === 'pending'),
+    [blueprint, sceneId],
+  )
+
+  const decideOmission = (omissionId: string, approve: boolean) =>
+    run(async () => {
+      const res = await postJson<{ blueprint: Blueprint; removed: string[] }>(
+        `/api/projects/${projectId}/omissions/${omissionId}`,
+        { approve },
+      )
+      setBlueprint(res.blueprint)
+      setFlash(
+        approve
+          ? res.removed.length
+            ? `删掉了 ${res.removed.length} 处，这一场的正文已经跟着更新`
+            : '标记为已删除，但正文里没找到那几句（可能已经被改过）'
+          : '保留这一句，正文一个字没动',
+      )
+    })
+
   useEffect(() => {
     if (!scene) return
     setForm({ title: scene.title, summary: scene.summary, objective: scene.objective, atmosphere: scene.atmosphere })
@@ -514,6 +536,38 @@ export default function Editor({ projectId, title, onBack, onPlay }: Props) {
               )
             })}
           </div>
+          <div className="side-block">
+            <div className="side-title">这一场的分镜</div>
+            {(scene?.script ?? []).slice(0, 24).map((b) => (
+              <div key={b.id} className={`beat-row ${b.kind}${b.source === 'added' ? ' added' : ''}`}>
+                <span className="beat-kind">{b.kind === 'dialogue' ? '台词' : b.kind === 'added' ? '补写' : '旁白'}</span>
+                <span className="beat-who">{b.who ?? ''}</span>
+                <span className="beat-text">{b.text}</span>
+              </div>
+            ))}
+            {scene && scene.script.length > 24 ? <p className="faint small">…还有 {scene.script.length - 24} 句</p> : null}
+            {scene && !scene.script.length ? <p className="faint small">这一场还没有分镜，重新编译一次就会拆好。</p> : null}
+          </div>
+
+          <div className="side-block">
+            <div className="side-title">想删的地方（{pendingHere.length}）</div>
+            {pendingHere.map((o) => (
+              <div key={o.id} className="omit-row">
+                <div className="omit-from">「{o.from}」</div>
+                <div className="omit-why">{o.reason || '没有写理由'} · {o.by === 'scriptor' ? '分镜师' : o.by === 'adapter' ? '原文校订者' : '编译期'}</div>
+                <div className="row-inline">
+                  <button className="btn small" disabled={busy} onClick={() => decideOmission(o.id, false)}>
+                    保留
+                  </button>
+                  <button className="btn small danger" disabled={busy} onClick={() => decideOmission(o.id, true)}>
+                    确认删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            {!pendingHere.length ? <p className="faint small">没有人提议删掉这一场的句子。删除只能提议，要点「确认删除」才会真的从原文里拿掉。</p> : null}
+          </div>
+
           <div className="side-block">
             <div className="side-title">选项去向一览</div>
             {(scene?.branches ?? []).map((b) => (

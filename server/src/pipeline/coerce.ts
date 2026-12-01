@@ -344,6 +344,7 @@ export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions 
       branches: coerceBranches(sc['branches']),
       passage: strList(sc['passage'], 8),
       lines: [],
+      script: [],
     })
   }
 

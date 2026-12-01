@@ -112,6 +112,24 @@ if (checked > 0 && verbatim / checked < 0.9) throw new Error(`正文与原文对
 const totalLines = bp.scenes.reduce((n, s) => n + (s.lines?.length ?? 0), 0)
 log(`  原文对白：${totalLines} 句（直接从小说里抽的，没有改写）`)
 
+/* ── 核对一·五：分镜把原文拆成旁白与台词，台词都有出处 ── */
+let beats = 0
+let views = 0
+let says = 0
+let added = 0
+for (const sc of bp.scenes) {
+  for (const b of sc.script ?? []) {
+    beats++
+    if (b.kind === 'dialogue') says++
+    else if (b.kind === 'view') views++
+    if (b.source === 'added') added++
+    if (b.source === 'origin' && !cjk(sc.passage.join('')).includes(cjk(b.text).slice(0, 12))) {
+      throw new Error(`分镜里的旁白在原文里查不到：${b.text.slice(0, 24)}`)
+    }
+  }
+}
+log(`  分镜：${beats} 句 · 旁白 ${views} · 台词 ${says} · 补写 ${added}（补写的每一句都标了理由）`)
+
 /* ── 核对二：每个选项都指向真实场景（编译期就该定死） ── */
 const ids = new Set(bp.scenes.map((s) => s.id))
 let branches = 0

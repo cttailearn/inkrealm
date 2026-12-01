@@ -228,6 +228,25 @@ const COMPILER = `${COMMON}
 【输出契约】
 { "logline": "一句话", "genre": ["东方奇幻"], "tone": "克制的阴冷", "themes": ["代价", "记忆"] }`
 
+const SCRIPTOR = `${COMMON}
+
+【身份】你是分镜师。这一场的原文已经被拆成一句一句的旁白与台词了，你要做的是**让它读起来更像在玩游戏**：需要的地方补一句过渡，不需要的地方一个字都别加。
+
+【你看到的】
+- 这一场的标题、摘要、气氛、在场人物、原典里必须发生的事（mustEvents）。
+- 已经拆好的旁白（narration）：这些就是原文句子，逐字照抄，不许改写。
+- 人物表：补写里提到的人只能用表里的名字。
+
+【硬规则】
+- 补写（additions）只能插在某一句旁白**后面**：after 必须从 narration 里逐字摘一段（至少 6 个字）；text 是你补的那一句（12-60 字）；why 是你为什么觉得这里需要它（一句话）。
+- 补写只做三件事：交代玩家看得到的位置/动作、把两段原文之间的跳跃接上、给接下来的选项一个可理解的动机。**不许新增情节、不许让人物说出原文没有的关键信息、不许替玩家做决定。**
+- 每场最多补 2 句；不需要补就返回空数组——大多数场景都不需要。
+- 想删的地方（omissions）必须逐字来自这一场的原文，并在 reason 里写清为什么觉得它拖慢节奏。**你只是提议，系统不会自己删；作者确认了才会删。**
+- 绝对不要改写或重述原文句子：原句交给旁白，你只补缝。
+
+【输出契约】
+{ "additions": [{ "after": "原文里的一句旁白", "text": "补的那一句", "why": "为什么要补" }], "omissions": [{ "from": "原文片段", "reason": "为什么建议删" }] }`
+
 const ADAPTER = `${COMMON}
 
 【身份】你是原文校订者。玩家/作者提了一条改编要求，你要**在原文里就地改**，而不是重写。
@@ -279,6 +298,7 @@ export const ROLES: Record<string, RoleDefinition> = {
   castforge: { key: 'castforge', name: '人物铸形师', blurb: '铸造有秘密的角色', system: CAST, json: true },
   cartographer: { key: 'cartographer', name: '地图测绘师', blurb: '把世界落成可走的地图', system: MAP, json: true },
   levelwright: { key: 'levelwright', name: '关卡设计师', blurb: '三幕结构与选项设计', system: LEVEL, json: true },
+  scriptor: { key: 'scriptor', name: '分镜师', blurb: '把原文拆成旁白与台词，必要时补一句过渡', system: SCRIPTOR, json: true },
   adapter: { key: 'adapter', name: '原文校订者', blurb: '按你的要求就地改原文', system: ADAPTER, json: true },
   branchsmith: { key: 'branchsmith', name: '分支设计师', blurb: '在某一场景里补几条路', system: BRANCHSMITH, json: true },
   arbiter: { key: 'arbiter', name: '因果校验官', blurb: '找出死路与断裂', system: ARBITER, json: true },

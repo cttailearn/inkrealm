@@ -451,6 +451,7 @@ function genLevel(p: Payload): {
       branches: [],
       passage: [],
       lines: [],
+      script: [],
     })
   }
 
@@ -655,6 +656,12 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genAdapt(payload))
     case 'branch':
       return JSON.stringify(genBranches(payload))
+    case 'scriptor':
+      return JSON.stringify({
+        additions: [],
+        omissions: [],
+        note: '本地引擎只把原文按句子拆开，不补写、不提议删除。',
+      })
     default:
       return '……'
   }

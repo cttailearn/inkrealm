@@ -17,6 +17,7 @@ import type {
   WorldBible,
 } from '../../../shared/types.ts'
 import { newId, nowIso } from '../util/misc.ts'
+import { scriptOf } from '../pipeline/beats.ts'
 import {
   applyDelta,
   branchChoices,
@@ -78,6 +79,8 @@ export function playTurn({ session, bible, blueprint, choiceId }: PlayOptions): 
 
   const passage = target.passage ?? []
   const npcs: NpcLine[] = target.lines ?? []
+  /* 分镜：老工程没有 script 时现拆一份，保证界面永远有旁白与台词可读 */
+  const beats = scriptOf(blueprint, target.id, bible.characters)
 
   const record: TurnRecord = {
     id: newId('turn'),
@@ -86,6 +89,7 @@ export function playTurn({ session, bible, blueprint, choiceId }: PlayOptions): 
     choiceId: branch.id,
     choiceText: branch.text,
     passage,
+    beats,
     narration: passage.join('\n\n'),
     npcs,
     ...(check ? { check } : {}),

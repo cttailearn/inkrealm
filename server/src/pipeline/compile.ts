@@ -24,12 +24,14 @@ import type {
 } from '../../../shared/types.ts'
 import { AGENT_NAMES, STEP_LABELS } from '../../../shared/types.ts'
 import { makeBackend } from '../llm/backend.ts'
+import type { Backend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson, pMap } from '../agents/role.ts'
 import { roleSystem } from '../agents/prompts.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
 import { adaptPassages } from './adapt.ts'
+import { addOmissions, attachScripts } from './beats.ts'
 import {
   coerceCast,
   coerceIssues,
@@ -54,6 +56,7 @@ const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
   { id: 'level', agent: 'levelwright', desc: '三幕、场景、选项、结局' },
   { id: 'passage', agent: 'levelwright', desc: '把原文段落原样装进每一场' },
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
+  { id: 'script', agent: 'scriptor', desc: '把原文拆成旁白与台词' },
   { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
@@ -154,6 +157,117 @@ export interface CompileOptions {
   signal?: AbortSignal
   /** 演示模式：跳过真实网络调用的等待动画（本地引擎本来就是即时的） */
   onProgress?: (progress: number, label: string) => void
+}
+
+/* ────────────────────── 分镜师的增量修补（可选的第二次过场） ────────────────────── */
+
+interface ScriptAddition {
+  after: string
+  text: string
+  why: string
+}
+
+interface ScriptEnrich {
+  added: number
+  omissions: number
+}
+
+/**
+ * 让分镜师看一遍已经拆好的分镜，补几句过渡、并提出想删的地方。
+ *
+ * 硬约束（校验在本地做，不靠提示词）：
+ * - 补写只能插在已有旁白后面，必须写清理由，每场最多两句；
+ * - 想删的必须逐字存在于这一场的原文里，而且只会进 omissions 列表等作者确认；
+ * - 改不了原文——它拿到的只有旁白文字，返回的「原句」对不上就整条丢弃。
+ */
+async function enrichScripts(opts: {
+  blueprint: Blueprint
+  characters: Character[]
+  backend: Backend
+  signal?: AbortSignal
+}): Promise<ScriptEnrich> {
+  let added = 0
+  let omissions = 0
+  await pMap(opts.blueprint.scenes, 2, async (scene) => {
+    if (!scene.script.length) return
+    const payload = JSON.stringify({
+      task: 'scriptor',
+      title: scene.title,
+      scene: {
+        id: scene.id,
+        title: scene.title,
+        summary: scene.summary,
+        atmosphere: scene.atmosphere,
+        participants: scene.participants,
+        mustEvents: scene.mustEvents,
+        /* 只给旁白，不给原文全文：分镜师看到的越少，越不容易自己编 */
+        narration: scene.script
+          .filter((b) => b.source === 'origin' && (b.kind === 'view' || b.kind === 'action'))
+          .slice(0, 12)
+          .map((b) => b.text),
+      },
+      characters: opts.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+    })
+    let res: { additions: ScriptAddition[]; omissions: { from: string; reason: string }[] } | null = null
+    try {
+      const got = await askJson<{ additions: ScriptAddition[]; omissions: { from: string; reason: string }[] }>({
+        backend: opts.backend,
+        agent: 'scriptor',
+        system: roleSystem('scriptor'),
+        user: payload,
+        coerce: (raw) => {
+          const rec = raw as Record<string, unknown>
+          const list = (v: unknown) => (Array.isArray(v) ? v : [])
+          const additions = list(rec['additions'])
+            .map((a) => a as Record<string, unknown>)
+            .map((a) => ({
+              after: String(a['after'] ?? '').trim().slice(0, 120),
+              text: String(a['text'] ?? '').trim().slice(0, 200),
+              why: String(a['why'] ?? '').trim().slice(0, 120),
+            }))
+            .filter((a) => a.text.length >= 2 && a.why.length >= 2)
+            .slice(0, 2)
+          const om = list(rec['omissions'])
+            .map((a) => a as Record<string, unknown>)
+            .map((a) => ({ from: String(a['from'] ?? '').trim().slice(0, 200), reason: String(a['reason'] ?? '').trim().slice(0, 200) }))
+            .filter((a) => a.from.length >= 4)
+            .slice(0, 2)
+          return additions.length || om.length ? { additions, omissions: om } : null
+        },
+        retries: 1,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      })
+      res = got.value
+    } catch {
+      res = null
+    }
+    if (!res) return
+    for (const add of res.additions) {
+      const idx = scene.script.findIndex((b) => b.source === 'origin' && b.text.includes(add.after) && add.after.length >= 2)
+      if (idx < 0) continue
+      scene.script.splice(idx + 1, 0, {
+        id: `${scene.id}_add${added + 1}`,
+        kind: 'added',
+        text: add.text,
+        source: 'added',
+        why: add.why,
+      })
+      added += 1
+    }
+    omissions += addOmissions(opts.blueprint, scene.id, 'scriptor', res.omissions).length
+  })
+  return { added, omissions }
+}
+
+/** 编译产物预览：让作者一眼看出旁白与台词是怎么交错的。 */
+function scriptPreview(blueprint: Blueprint): string {
+  return blueprint.scenes
+    .slice(0, 3)
+    .map((s) => {
+      const head = s.script.slice(0, 4).map((b) => (b.kind === 'dialogue' ? `${b.who ?? '某人'}：「${b.text}」` : b.text))
+      return `【${s.title}】\n${head.join('\n')}`
+    })
+    .join('\n\n')
 }
 
 /** 章节载荷：大书抽样，避免把整本书塞进上下文。 */
@@ -492,6 +606,26 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     }
     artifact('adapt', blueprint.scenes.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
     return res
+  })
+
+  /* ── 7c. 分镜：把原文拆成旁白与台词 ── */
+  await step('script', 'scriptor', async () => {
+    const stats = attachScripts(blueprint, characters)
+    log('scriptor', 'info', `把 ${stats.beats} 句原文拆成旁白与台词：台词 ${stats.dialogue} 句，补写 ${stats.added} 句`)
+    /* 有真模型、而且这本书不长的时候，让分镜师再过一遍：它只能补过渡句（标注 added），
+       不能改原文；想删的内容一律进 omissions，等作者确认。 */
+    if (!backend.local && blueprint.scenes.length <= 12) {
+      const made = await enrichScripts({ blueprint, characters, backend, ...(signal ? { signal } : {}) })
+      if (made.added || made.omissions) {
+        log(
+          'scriptor',
+          'info',
+          `分镜师补了 ${made.added} 句过渡${made.omissions ? `，另外提了 ${made.omissions} 处想删的地方——等你在编辑器里确认，不会自动删` : ''}`,
+        )
+      }
+    }
+    artifact('script', scriptPreview(blueprint))
+    return stats
   })
 
   /* ── 8. 校验 ── */

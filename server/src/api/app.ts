@@ -24,6 +24,7 @@ import { PlayError, playTurn } from '../game/play.ts'
 import { branchChoices, initState } from '../game/engine.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { EditError, addBranch, patchScene, removeBranch, repairBranchIds, suggestBranches, updateBranch } from '../edit/ops.ts'
+import { resolveOmission, scriptOf } from '../pipeline/beats.ts'
 import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
 import {
@@ -242,6 +243,7 @@ api.post('/projects/:id/sessions', (c) => {
       actId: session.state.actId,
       passage: opening?.passage ?? [],
       lines: opening?.lines ?? [],
+      script: opening ? scriptOf(blueprint, opening.id, bible.characters) : [],
       choices: starters,
     },
   })
@@ -394,5 +396,31 @@ api.post('/projects/:id/scenes/:sid/suggest', async (c) => {
     const message = err instanceof Error ? err.message : String(err)
     return c.json({ error: truncate(`补分支失败：${message}`, 400) }, 500)
   }
+})
+
+/* 删除提议：编译期或分镜师说「这一句可以省」，只有作者点确认才真的从原文里拿掉 */
+api.get('/projects/:id/omissions', (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  return c.json({ omissions: found.blueprint.omissions ?? [] })
+})
+
+api.post('/projects/:id/omissions/:oid', async (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const bible = readBible(projectId)
+  if (!bible) return c.json({ error: '世界设定不存在，先把这本书编译完' }, 400)
+  const body = (await c.req.json().catch(() => ({}))) as { approve?: boolean }
+  const res = resolveOmission(found.blueprint, bible.characters, c.req.param('oid'), body.approve === true)
+  if (!res) return c.json({ error: '没有这条删除提议，刷新一下再看' }, 404)
+  writeBlueprint(projectId, found.blueprint)
+  writeMeta({ ...found.meta, updatedAt: nowIso() })
+  return c.json({
+    omission: res.omission,
+    scene: res.scene,
+    removed: res.removed,
+    blueprint: found.blueprint,
+  })
 })
 

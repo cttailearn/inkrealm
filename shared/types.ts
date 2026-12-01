@@ -225,6 +225,8 @@ export interface Scene {
   passage: string[]
   /** 从原文里抽出来的对白（说话人 + 原句） */
   lines: NpcLine[]
+  /** 分镜脚本：旁白 / 台词 / 动作 / 补写，游玩时按这个顺序铺开 */
+  script: Beat[]
   /** AVG 选项（编译期全部定好目标） */
   branches: Branch[]
 }
@@ -243,6 +245,46 @@ export interface Ending {
   kind: 'good' | 'bad' | 'secret' | 'neutral'
   condition: string
   epilogue: string
+}
+
+/**
+ * 一场戏的基本单位：一句话、一段旁白、一句台词。
+ *
+ * 正文（passage）是原文的段落；script 是把它按「谁在说、谁在看」拆开之后的样子。
+ * 拆开不是为了改故事，是为了让它读起来像在玩：旁白是画外音，台词是有人站在你对面说话。
+ */
+export type BeatKind = 'view' | 'dialogue' | 'action' | 'inner' | 'added'
+
+export interface Beat {
+  id: string
+  kind: BeatKind
+  text: string
+  /** 说话人（dialogue 才有） */
+  who?: string
+  characterId?: string
+  /** origin = 原文原句；rewrite = 照原文改写（意思不变）；added = 补写 */
+  source: 'origin' | 'rewrite' | 'added'
+  /** rewrite 时的原文出处 */
+  from?: string
+  /** added 的一句话理由：为什么这里需要补这一句 */
+  why?: string
+}
+
+/**
+ * 想删掉的原文片段——**不自动生效**，要作者确认。
+ *
+ * 编译期任何一步都不许动删除；它只能提出「这一句想省掉，因为……」，
+ * 由人在编辑器里点确认，才真的从 passage 里拿掉。
+ */
+export interface Omission {
+  id: string
+  sceneId: string
+  /** 打算删掉的原文片段（必须在 passage 里逐字存在） */
+  from: string
+  reason: string
+  status: 'pending' | 'approved' | 'rejected'
+  by: AgentKey
+  at: number
 }
 
 export interface Choice {
@@ -265,6 +307,8 @@ export interface Blueprint {
   opening: { sceneId: string; situation: string; hook: string }
   victory: string
   defeat: string
+  /** 编译期提出、还没被作者确认的删除项 */
+  omissions?: Omission[]
 }
 
 /* ─────────────────────────── 编译流程 ─────────────────────────── */
@@ -373,6 +417,7 @@ export type AgentKey =
   | 'castforge'
   | 'cartographer'
   | 'levelwright'
+  | 'scriptor'
   | 'adapter'
   | 'branchsmith'
   | 'arbiter'
@@ -386,6 +431,8 @@ export interface TurnRecord {
   choiceText?: string
   /** 这一场呈现的原文段落 */
   passage: string[]
+  /** 旁白 / 台词 / 动作的分镜（游玩时按这个顺序铺开） */
+  beats: Beat[]
   /** passage 的整段文本，便于直接渲染 */
   narration: string
   npcs: NpcLine[]
@@ -466,6 +513,7 @@ export interface OpeningInfo {
   actId: string
   passage: string[]
   lines: NpcLine[]
+  script: Beat[]
   choices: Choice[]
 }
 
@@ -480,6 +528,7 @@ export const STEP_LABELS: Record<string, string> = {
   plot: '情节测绘',
   level: '关卡设计',
   passage: '原文装订',
+  script: '分镜拆解',
   adapt: '原文校订',
   validate: '因果校验',
   assemble: '蓝图装订',
@@ -492,9 +541,18 @@ export const AGENT_NAMES: Record<string, string> = {
   castforge: '人物铸形师',
   cartographer: '情节测绘师',
   levelwright: '关卡设计师',
+  scriptor: '分镜师',
   adapter: '原文校订者',
   branchsmith: '分支设计师',
   arbiter: '因果校验官',
+}
+
+export const BEAT_KIND_LABELS: Record<BeatKind, string> = {
+  view: '旁白',
+  dialogue: '台词',
+  action: '动作',
+  inner: '心声',
+  added: '补写',
 }
 
 export const BRANCH_KIND_LABELS: Record<Branch['kind'], string> = {

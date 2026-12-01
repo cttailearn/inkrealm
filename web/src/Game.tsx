@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  Beat,
   Blueprint,
   CheckOutcome,
   Choice,
@@ -38,6 +39,7 @@ interface Opening {
   actId: string
   passage: string[]
   lines: NpcLine[]
+  script?: Beat[]
   choices: Choice[]
 }
 
@@ -48,42 +50,9 @@ const CLOCK_LABEL = Object.fromEntries(DEFAULT_CLOCKS.map((c) => [c.key, c.label
  * 分屏读原文：按字数切屏，而不是按段数。
  *
  * 中文网文一行一段，一章能切出近百段；按六段一屏要点十几次才读到选项，
- * 按七百字一屏才是「读一屏、翻一页」的节奏。
+ * 按六百字一屏才是「读一屏、翻一页」的节奏。
  */
 const PAGE_CHARS = 600
-
-/** 返回每一屏的结束下标（不含）。 */
-function pageBreaks(paras: string[], chars = PAGE_CHARS): number[] {
-  if (!paras.length) return []
-  const out: number[] = []
-  let acc = 0
-  for (let i = 0; i < paras.length; i++) {
-    acc += paras[i]!.length
-    if (acc >= chars || i === paras.length - 1) {
-      out.push(i + 1)
-      acc = 0
-    }
-  }
-  return out.length ? out : [paras.length]
-}
-
-/**
- * 把这一场切成几屏，每屏一页，左右滑动阅读。
- *
- * 用 pageBreaks 的切点来分，保证「同一段不会跨两屏被切开」——
- * 原文的段落是最小单位，一屏一屏读下来就是顺着小说读。
- */
-function slicePages(paras: string[], chars = PAGE_CHARS): string[][] {
-  if (!paras.length) return [[]]
-  const cuts = pageBreaks(paras, chars)
-  const out: string[][] = []
-  let from = 0
-  for (const to of cuts) {
-    out.push(paras.slice(from, to))
-    from = to
-  }
-  return out.length ? out : [paras]
-}
 
 function hour(iso?: string): string {
   if (!iso) return ''
@@ -120,19 +89,66 @@ function CheckBlock({ check }: { check: CheckOutcome }) {
   )
 }
 
-/** 原文段落：一段一段排，不做任何改写。limit 是「这一屏只翻到第几段」。 */
-function Passage({ paras, limit }: { paras: string[]; limit?: number }) {
-  if (!paras.length) return <p className="narration muted">（这一场没有分到原文段落）</p>
-  const shown = typeof limit === 'number' ? paras.slice(0, limit) : paras
+/** 分镜：把这一场的原文按「旁白 / 台词」排开。
+ *
+ * 旁白是原文句子，一个字都没改；台词是从原文引号里拆出来的，说话人由上下文认出来。
+ * 标着「补写」的那几句是编译期分镜师补的过渡——它不属于原文，所以明确标出来，
+ * 鼠标移上去能看到为什么要补。
+ */
+function Script({ beats }: { beats: Beat[] }) {
+  if (!beats.length) return <p className="narration muted">（这一场没有分到原文）</p>
   return (
-    <div className="passage">
-      {shown.map((p, i) => (
-        <p className="narration" key={`${i}-${p.slice(0, 8)}`}>
-          {p}
-        </p>
-      ))}
+    <div className="passage script">
+      {beats.map((b) =>
+        b.kind === 'dialogue' ? (
+          <div className={`say-line kind-${b.source}`} key={b.id}>
+            {b.who ? <span className="say-name">{b.who}</span> : null}
+            <span>「{b.text}」</span>
+            {b.source === 'added' ? (
+              <span className="beat-tag" title={b.why ?? '这一句是补写的'}>
+                补写
+              </span>
+            ) : null}
+          </div>
+        ) : (
+          <p className={`narration beat-${b.kind}`} key={b.id} title={b.why ?? undefined}>
+            {b.source === 'added' ? <span className="beat-tag">补写</span> : null}
+            {b.text}
+          </p>
+        ),
+      )}
     </div>
   )
+}
+
+/** 老存档没有分镜：把段落当成旁白显示，照样能读。 */
+function beatsOf(rec: { beats?: Beat[]; passage: string[] }): Beat[] {
+  if (rec.beats?.length) return rec.beats
+  return rec.passage.map((text, i) => ({
+    id: `fallback_${i}`,
+    kind: 'view' as const,
+    text,
+    source: 'origin' as const,
+  }))
+}
+
+/** 按字数把分镜切屏：一句台词不会被劈成两屏。 */
+function sliceBeatPages(beats: Beat[], chars = PAGE_CHARS): Beat[][] {
+  if (!beats.length) return [[]]
+  const out: Beat[][] = []
+  let page: Beat[] = []
+  let acc = 0
+  for (const b of beats) {
+    page.push(b)
+    acc += b.text.length
+    if (acc >= chars) {
+      out.push(page)
+      page = []
+      acc = 0
+    }
+  }
+  if (page.length) out.push(page)
+  return out.length ? out : [beats]
 }
 
 /**
@@ -250,6 +266,7 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
           actId: old.session.state.actId,
           passage: scene?.passage ?? [],
           lines: scene?.lines ?? [],
+          script: scene?.script ?? [],
           choices: last?.choices ?? [],
         })
       } else {
@@ -326,8 +343,13 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
       : DEFAULT_CLOCKS.map((c) => ({ key: c.key, label: CLOCK_LABEL[c.key] ?? c.label, max: c.max }))
 
   /* 一场原文切成几屏：横向滑动读，最后一屏才是选项。 */
-  const livePassage = latest ? latest.passage : opening?.passage ?? []
-  const slices = useMemo(() => slicePages(livePassage), [livePassage])
+  const liveBeats = useMemo<Beat[]>(() => {
+    if (latest) return beatsOf(latest)
+    const script = opening?.script
+    if (script?.length) return script
+    return beatsOf({ passage: opening?.passage ?? [] })
+  }, [latest, opening])
+  const slices = useMemo(() => sliceBeatPages(liveBeats), [liveBeats])
   const pageCount = slices.length + 1
   const onChoicePage = pageIdx >= slices.length
   const curLines = latest ? latest.npcs : opening?.lines ?? []
@@ -520,7 +542,7 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
         {/* ── 中栏：一屏一页，左右滑动读正文 ── */}
         <main className="table-col center">
           <div className="reader" ref={readerRef} onScroll={onReaderScroll}>
-            {slices.map((paras, i) => (
+            {slices.map((beats, i) => (
               <section className="reader-page" key={`page-${i}`}>
                 <div className="reader-inner">
                   {i === 0 ? (
@@ -544,8 +566,8 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
                       ) : null}
                     </>
                   ) : null}
-                  <Passage paras={paras} />
-                  {i === slices.length - 1 ? <NpcLines lines={curLines} paras={livePassage} /> : null}
+                  <Script beats={beats} />
+                  {i === slices.length - 1 ? <NpcLines lines={curLines} paras={latest?.passage ?? opening?.passage ?? []} /> : null}
                 </div>
               </section>
             ))}
@@ -643,7 +665,7 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
                       你选了 <b>{t.choiceText}</b>
                     </div>
                   ) : null}
-                  <Passage paras={t.passage} />
+                  <Script beats={beatsOf(t)} />
                   <NpcLines lines={t.npcs} paras={t.passage} />
                   {t.check ? <CheckBlock check={t.check} /> : null}
                   <DeltaLine record={t} />

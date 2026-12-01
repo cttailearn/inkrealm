@@ -809,6 +809,26 @@ a { color: var(--gold); }
 .game-page .side-scroll{height:100%}
 .game-page .story{height:100%}
 .turn-head{display:flex;align-items:baseline;gap:10px}
+/* ── 分镜：旁白一句一段，台词单独成行 ── */
+.script .narration{margin:0 0 12px;text-indent:2em}
+.script .say-line{margin:2px 0 13px;padding-left:12px;border-left:2px solid rgba(211,168,106,.24);font-size:16px;line-height:1.92;color:#ded7c9;text-indent:0}
+.script .say-line .say-name{margin-right:2px}
+.script .say-line.kind-rewrite{border-left-color:rgba(121,168,154,.5)}
+.script .say-line.kind-added{border-left-color:rgba(194,73,47,.55)}
+.script .narration.beat-added{color:#d8cfc0}
+.script .narration.beat-action,.script .narration.beat-inner{color:#cfc7b8;font-style:italic}
+.beat-tag{display:inline-block;margin-right:8px;font-family:var(--sans);font-style:normal;font-size:10px;letter-spacing:.12em;color:var(--cinnabar);border:1px solid rgba(194,73,47,.4);border-radius:999px;padding:0 6px;transform:translateY(-1px);cursor:help}
+
+/* ── 编辑器右栏：分镜与删除提议 ── */
+.beat-row{display:grid;grid-template-columns:34px 46px 1fr;gap:6px;align-items:baseline;font-size:12px;line-height:1.7;padding:4px 0;border-bottom:1px dashed rgba(255,255,255,.05)}
+.beat-kind{font-size:9.5px;letter-spacing:.08em;color:var(--jade);border:1px solid rgba(121,168,154,.3);border-radius:999px;padding:0 5px;text-align:center}
+.beat-row.dialogue .beat-kind{color:var(--gold);border-color:rgba(211,168,106,.34)}
+.beat-row.added .beat-kind{color:var(--cinnabar);border-color:rgba(194,73,47,.42)}
+.beat-who{color:var(--ink-dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.beat-text{color:var(--ink-dim);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.omit-row{border:1px solid rgba(194,73,47,.22);border-radius:8px;padding:8px 9px;margin:0 0 8px;background:rgba(194,73,47,.05)}
+.omit-from{font-family:var(--serif);font-size:12.5px;color:var(--ink);line-height:1.75;margin-bottom:3px}
+.omit-why{font-size:11px;color:var(--faint, #8b8377);margin-bottom:6px}
 /* 正文里没出现过的对白提示 */
 .say-wrap{margin:14px 0 0;display:grid;gap:5px}
 .say-line{display:flex;gap:8px;align-items:baseline;font-family:var(--serif);font-size:14px;color:var(--ink-dim)}
