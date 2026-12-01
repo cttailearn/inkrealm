@@ -46,13 +46,40 @@ function speakerNear(window: string, roster: Roster, prefer: 'before' | 'after')
     /* 引号前面：名字后面必须紧跟说话动词或标点，否则它只是在描述动作 */
     if (prefer === 'before') {
       const tail = window.slice(at + cand.name.length, at + cand.name.length + 3)
-      const speaks = /^(说|道|问|答|喊|叫|笑|应|叹|开口|低声|沉声|冷笑|追问|反问|嘀咕|念|念道)/.test(tail.trim())
+      const speaks =
+        /^(说|道|问|答|喊|叫|笑|吼|骂|劝|应|叹|斥|讥|嘲|求|催|念|补|接|打断|解释|补充|提醒|喃喃|嘟囔|嘀咕|低声|沉声|厉声|柔声|轻声|冷笑|怒道|急道|笑着|开口|说道|问道|答道|应道|回道)/.test(
+          tail.trim(),
+        )
       const punctuated = tail === '' || /^[^一-龥]/.test(tail)
       if (!speaks && !punctuated) continue
     }
     if (!best || (prefer === 'before' ? at > best.at : at < best.at)) best = { ...cand, at }
   }
   return best
+}
+
+/** 这一段是不是「只有一句引号、没有别的字」。 */
+function isQuoteOnly(p: string): boolean {
+  const t = p.trim()
+  if (!/^[“「]/.test(t)) return false
+  QUOTE.lastIndex = 0
+  const m = QUOTE.exec(t)
+  QUOTE.lastIndex = 0
+  if (!m) return false
+  return m.index === 0 && m.index + m[0].length >= t.length - 1
+}
+
+/** 下一段开头的主语就是刚说话的人（只认人物表、而且必须真的在开头）。 */
+function speakerAtHead(head: string, roster: Roster): { name: string; id: string; player: boolean } | null {
+  if (!head || /^[“「]/.test(head)) return null
+  for (const cand of roster.names) {
+    if (!head.startsWith(cand.name)) continue
+    const tail = head.slice(cand.name.length, cand.name.length + 4).trim()
+    /* 「陈远一脸懵逼」这类动作描写可以；「陈远的早餐」这种所属关系不算 */
+    if (/^(的|之)/.test(tail)) continue
+    return cand
+  }
+  return null
 }
 
 /** 叙述：按句切，短句并成一条，避免「他。」这种一屏幕一个字。 */
@@ -99,17 +126,23 @@ export function splitScript(scene: Scene, characters: Character[]): Beat[] {
     let cursor = 0
     let m: RegExpExecArray | null
     let found = false
+    const quoteOnly = isQuoteOnly(p)
+    /* 只说了一句话的那一段，说话人常常写在下段的开头：「“……”」+「林书彤一脸嫌弃地看着他。」
+       这是有据可查的写法（下一段的主语就是刚开口的人），仍然只认人物表里的名字。 */
+    const nextHead = quoteOnly ? String(scene.passage[pi + 1] ?? '').trim().slice(0, 8) : ''
     while ((m = QUOTE.exec(p))) {
       found = true
       narrationBeats(p.slice(cursor, m.index), out, prefix)
       const line = m[1].replace(/\s+/g, ' ').trim()
-      const before = p.slice(Math.max(0, m.index - 20), m.index)
-      const after = p.slice(m.index + m[0].length, m.index + m[0].length + 12)
+      const before = p.slice(Math.max(0, m.index - 32), m.index)
+      const after = p.slice(m.index + m[0].length, m.index + m[0].length + 24)
       const nearBefore = speakerNear(before, roster, 'before')
       const nearAfter = speakerNear(after, roster, 'after')
-      const near = nearBefore && nearBefore.at >= before.length - 12 ? nearBefore : nearAfter
+      const near = nearBefore && nearBefore.at >= before.length - 20 ? nearBefore : nearAfter
+      const byNextPara = near ? null : speakerAtHead(nextHead, roster)
       /* 找不到明写的说话人就不标：宁可没有名字，也不要安到错的人头上 */
-      const who: { name: string; id: string; player: boolean } | null = near ?? (lastWhoPara === pi ? lastWho : null)
+      const who: { name: string; id: string; player: boolean } | null =
+        near ?? byNextPara ?? (lastWhoPara === pi ? lastWho : null)
       if (who) {
         lastWho = who
         lastWhoPara = pi

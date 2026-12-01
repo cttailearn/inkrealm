@@ -180,15 +180,19 @@ interface ScriptEnrich {
  * - 想删的必须逐字存在于这一场的原文里，而且只会进 omissions 列表等作者确认；
  * - 改不了原文——它拿到的只有旁白文字，返回的「原句」对不上就整条丢弃。
  */
-async function enrichScripts(opts: {
+export async function enrichScripts(opts: {
   blueprint: Blueprint
   characters: Character[]
   backend: Backend
+  /** 只过这几场（长书抽样，别把几百场全发给模型） */
+  sceneIds?: string[]
   signal?: AbortSignal
 }): Promise<ScriptEnrich> {
   let added = 0
   let omissions = 0
-  await pMap(opts.blueprint.scenes, 2, async (scene) => {
+  const only = opts.sceneIds ? new Set(opts.sceneIds) : null
+  const scenes = only ? opts.blueprint.scenes.filter((s) => only.has(s.id)) : opts.blueprint.scenes
+  await pMap(scenes, 2, async (scene) => {
     if (!scene.script.length) return
     const payload = JSON.stringify({
       task: 'scriptor',
@@ -270,8 +274,23 @@ function scriptPreview(blueprint: Blueprint): string {
     .join('\n\n')
 }
 
+/** 场景抽样：长书有上百场，分镜师只过其中若干场，控制成本。 */
+function sampleScenes(blueprint: Blueprint, n: number): string[] {
+  const scenes = blueprint.scenes
+  if (scenes.length <= n) return scenes.map((s) => s.id)
+  const picks = new Set<number>([0, scenes.length - 1])
+  const stride = (scenes.length - 1) / Math.max(1, n - 1)
+  for (let i = 0; picks.size < n && i <= n * 3; i++) picks.add(Math.round(i * stride))
+  return Array.from(picks)
+    .filter((i) => i >= 0 && i < scenes.length)
+    .sort((a, b) => a - b)
+    .slice(0, n)
+    .map((i) => scenes[i]!.id)
+}
+
 /** 章节载荷：大书抽样，避免把整本书塞进上下文。 */
 function chapterPayload(chapters: Chapter[], perChapter = 900, maxChapters = 12) {
+
   const make = (list: Chapter[], flag: boolean) =>
     list.map((c) => ({ index: c.index, title: c.title, text: truncate(c.text, perChapter), ...(flag ? { sampled: true } : {}) }))
   if (chapters.length <= maxChapters) return make(chapters, false)
@@ -612,16 +631,19 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   await step('script', 'scriptor', async () => {
     const stats = attachScripts(blueprint, characters)
     log('scriptor', 'info', `把 ${stats.beats} 句原文拆成旁白与台词：台词 ${stats.dialogue} 句，补写 ${stats.added} 句`)
-    /* 有真模型、而且这本书不长的时候，让分镜师再过一遍：它只能补过渡句（标注 added），
-       不能改原文；想删的内容一律进 omissions，等作者确认。 */
-    if (!backend.local && blueprint.scenes.length <= 12) {
-      const made = await enrichScripts({ blueprint, characters, backend, ...(signal ? { signal } : {}) })
+    /* 有真模型时，让分镜师再过一遍：它只能补过渡句（标注 added），不能改原文；
+       想删的内容一律进 omissions，等作者确认。长书只抽样若干场，控制成本。 */
+    if (!backend.local && blueprint.scenes.length) {
+      const sample = sampleScenes(blueprint, 12)
+      const made = await enrichScripts({ blueprint, characters, backend, sceneIds: sample, ...(signal ? { signal } : {}) })
       if (made.added || made.omissions) {
         log(
           'scriptor',
           'info',
-          `分镜师补了 ${made.added} 句过渡${made.omissions ? `，另外提了 ${made.omissions} 处想删的地方——等你在编辑器里确认，不会自动删` : ''}`,
+          `分镜师看过 ${sample.length} 场，补了 ${made.added} 句过渡${made.omissions ? `，另外提了 ${made.omissions} 处想删的地方——等你在编辑器里确认，不会自动删` : ''}`,
         )
+      } else {
+        log('scriptor', 'info', `分镜师看过 ${sample.length} 场，觉得不需要补写，也没提删除`)
       }
     }
     artifact('script', scriptPreview(blueprint))
