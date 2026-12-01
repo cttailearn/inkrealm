@@ -271,7 +271,17 @@ export function coerceMap(raw: Record<string, unknown>): GameLocation[] | null {
 
 const DEFAULT_CHECK_STATS = new Set(['vigor', 'will', 'insight', 'guile'])
 
-export function coerceLevel(raw: Record<string, unknown>): {
+export interface LevelOptions {
+  /** 分卷编译时的 id 前缀，避免多批场景 id 撞车 */
+  idPrefix?: string
+  /** 强制归入某一幕（分卷编译时一批一幕） */
+  actId?: string
+  actTitle?: string
+  /** 单批最多接受几场 */
+  maxScenes?: number
+}
+
+export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions = {}): {
   acts: Act[]
   scenes: Scene[]
   endings: Ending[]
@@ -280,23 +290,25 @@ export function coerceLevel(raw: Record<string, unknown>): {
   victory: string
   defeat: string
 } | null {
+  const prefix = options.idPrefix ?? ''
+  const maxScenes = Math.min(60, Math.max(4, options.maxScenes ?? 12))
   const rawScenes = list(raw['scenes'])
   if (!rawScenes.length) return null
   const seen = new Set<string>()
   const scenes: Scene[] = []
 
-  for (let i = 0; i < rawScenes.length && scenes.length < 12; i++) {
+  for (let i = 0; i < rawScenes.length && scenes.length < maxScenes; i++) {
     const sc = rec(rawScenes[i])
     const title = s(sc['title']).slice(0, 30) || `第${scenes.length + 1}幕`
-    let id = s(sc['id']) || `scene_${scenes.length + 1}`
-    if (seen.has(id)) id = `scene_${scenes.length + 1}`
+    let id = `${prefix}${s(sc['id']) || `scene_${scenes.length + 1}`}`
+    if (seen.has(id)) id = `${prefix}scene_${scenes.length + 1}`
     seen.add(id)
     const check = rec(sc['check'])
     const statKey = s(check['stat'])
     const hasCheck = Object.keys(check).length > 0 && Boolean(s(check['success']) || s(check['failure']))
     scenes.push({
       id,
-      actId: s(sc['actId']) || 'act_1',
+      actId: options.actId ?? `${prefix}${s(sc['actId']) || 'act_1'}`,
       title,
       locationId: s(sc['locationId']) || 'loc_1',
       summary: s(sc['summary']).slice(0, 400) || '你到了这里。',
@@ -338,7 +350,9 @@ export function coerceLevel(raw: Record<string, unknown>): {
   const ids = new Set(scenes.map((sc) => sc.id))
   for (let i = 0; i < scenes.length; i++) {
     const sc = scenes[i]!
-    sc.exits = sc.exits.filter((e) => ids.has(e.to) && e.to !== sc.id)
+    sc.exits = sc.exits
+      .map((e) => ({ ...e, to: `${prefix}${e.to}` }))
+      .filter((e) => ids.has(e.to) && e.to !== sc.id)
     if (!sc.exits.length) {
       const next = scenes[(i + 1) % scenes.length]
       if (next && next.id !== sc.id) sc.exits.push({ to: next.id, label: '继续往前', condition: '无' })
@@ -346,7 +360,9 @@ export function coerceLevel(raw: Record<string, unknown>): {
     }
     sc.mustEvents = sc.mustEvents.length ? sc.mustEvents : sc.beats.slice(0, 3)
     // 分支：编译期就把目标定死，悬空的直接丢掉，保证每一场至少有一条可走的路
-    sc.branches = sc.branches.filter((b) => ids.has(b.to))
+    sc.branches = sc.branches
+      .map((b) => ({ ...b, to: `${prefix}${b.to}` }))
+      .filter((b) => ids.has(b.to))
     if (!sc.branches.length) {
       sc.branches = sc.exits.slice(0, 3).map((e, k) => ({
         id: `br_${sc.id}_${k + 1}`,
@@ -361,21 +377,32 @@ export function coerceLevel(raw: Record<string, unknown>): {
 
   const rawActs = list(raw['acts'])
   const actIds = new Set(scenes.map((sc) => sc.actId))
-  for (const sc of scenes) if (!actIds.has(sc.actId)) sc.actId = 'act_1'
+  for (const sc of scenes) if (!actIds.has(sc.actId)) sc.actId = options.actId ?? `${prefix}act_1`
   const acts: Act[] = []
-  const ordered = ['act_1', 'act_2', 'act_3', ...Array.from(new Set(scenes.map((sc) => sc.actId)))]
-  for (const actId of unique(ordered)) {
-    const own = scenes.filter((sc) => sc.actId === actId)
-    if (!own.length) continue
-    const found = rawActs.map((a) => rec(a)).find((a) => s(a['id']) === actId)
-    const range = Array.isArray(rec(found)['chapterRange']) ? (rec(found)['chapterRange'] as unknown[]) : []
+  if (options.actId && options.actTitle) {
+    // 分卷编译：这一批就是这一幕，不再让模型自己分幕
     acts.push({
-      id: actId,
-      title: s(rec(found)['title']).slice(0, 24) || `第${acts.length + 1}幕`,
-      summary: s(rec(found)['summary']).slice(0, 200) || '这一幕的核心是选择。',
-      sceneIds: own.map((sc) => sc.id),
-      chapterRange: [Math.round(n(range[0], 1)), Math.round(n(range[1], 1))],
+      id: options.actId,
+      title: options.actTitle.slice(0, 24),
+      summary: s(rec(raw['act'])['summary']).slice(0, 200) || `这一幕涵盖第 ${s(rec(raw['act'])['chapterRange']) || ''} 章。`,
+      sceneIds: scenes.map((sc) => sc.id),
+      chapterRange: [1, 1],
     })
+  } else {
+    const ordered = ['act_1', 'act_2', 'act_3', ...Array.from(new Set(scenes.map((sc) => sc.actId)))]
+    for (const actId of unique(ordered)) {
+      const own = scenes.filter((sc) => sc.actId === actId)
+      if (!own.length) continue
+      const found = rawActs.map((a) => rec(a)).find((a) => s(a['id']) === actId)
+      const range = Array.isArray(rec(found)['chapterRange']) ? (rec(found)['chapterRange'] as unknown[]) : []
+      acts.push({
+        id: actId,
+        title: s(rec(found)['title']).slice(0, 24) || `第${acts.length + 1}幕`,
+        summary: s(rec(found)['summary']).slice(0, 200) || '这一幕的核心是选择。',
+        sceneIds: own.map((sc) => sc.id),
+        chapterRange: [Math.round(n(range[0], 1)), Math.round(n(range[1], 1))],
+      })
+    }
   }
 
   const endings: Ending[] = list(raw['endings'])
@@ -438,7 +465,7 @@ export function coerceLevel(raw: Record<string, unknown>): {
       clocks: clocks.length ? clocks : DEFAULT_CLOCKS,
     },
     opening: {
-      sceneId: ids.has(s(opening['sceneId'])) ? s(opening['sceneId']) : first.id,
+      sceneId: ids.has(`${prefix}${s(opening['sceneId'])}`) ? `${prefix}${s(opening['sceneId'])}` : first.id,
       situation: s(opening['situation']).slice(0, 300) || first.summary,
       hook: s(opening['hook']).slice(0, 200) || first.atmosphere,
     },

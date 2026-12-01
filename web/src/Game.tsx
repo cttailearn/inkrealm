@@ -43,8 +43,28 @@ interface Opening {
 const STAT_LABEL = Object.fromEntries(DEFAULT_STATS.map((s) => [s.key, s.label]))
 const CLOCK_LABEL = Object.fromEntries(DEFAULT_CLOCKS.map((c) => [c.key, c.label]))
 
-/** 一屏读几段原文：一章切成几场之后，一场往往有二三十段，一次全塞给玩家太噎。 */
-const PAGE = 6
+/**
+ * 分屏读原文：按字数切屏，而不是按段数。
+ *
+ * 中文网文一行一段，一章能切出近百段；按六段一屏要点十几次才读到选项，
+ * 按七百字一屏才是「读一屏、翻一页」的节奏。
+ */
+const PAGE_CHARS = 700
+
+/** 返回每一屏的结束下标（不含）。 */
+function pageBreaks(paras: string[], chars = PAGE_CHARS): number[] {
+  if (!paras.length) return []
+  const out: number[] = []
+  let acc = 0
+  for (let i = 0; i < paras.length; i++) {
+    acc += paras[i]!.length
+    if (acc >= chars || i === paras.length - 1) {
+      out.push(i + 1)
+      acc = 0
+    }
+  }
+  return out.length ? out : [paras.length]
+}
 
 function hour(iso?: string): string {
   if (!iso) return ''
@@ -52,11 +72,14 @@ function hour(iso?: string): string {
   return Number.isNaN(d.getTime()) ? '' : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-/** 「我在第几章」：编译期装订时记下的原文出处。 */
-function sourceLine(scene?: { sourceRef?: { chapter: number; title: string } } | null): string {
+/** 「我在第几章」：编译期装订时按真实切片记下的原文出处。 */
+function sourceLine(scene?: { sourceRef?: { chapter: number; chapterTo?: number; title: string } } | null): string {
   if (!scene?.sourceRef) return ''
-  const t = scene.sourceRef.title ? ` · ${scene.sourceRef.title}` : ''
-  return `第 ${scene.sourceRef.chapter} 章${t}`
+  const { chapter, chapterTo, title } = scene.sourceRef
+  const span = chapterTo && chapterTo > chapter ? `第 ${chapter}–${chapterTo} 章` : `第 ${chapter} 章`
+  // 老工程的标题还带着「第1章」前缀，显示时再剥一层，别让界面出现两个章号
+  const clean = title.replace(/^第\s*[0-9一二三四五六七八九十百千零两]{1,6}\s*[章回节卷篇]\s*/, '').trim()
+  return clean ? `${span} · ${clean}` : span
 }
 
 function CheckBlock({ check }: { check: CheckOutcome }) {
@@ -275,11 +298,22 @@ export default function Game({ projectId, onBack }: Props) {
   const player = bible?.characters.find((c) => c.role === 'player') ?? bible?.characters[0] ?? null
   const state: GameState | null = session?.state ?? null
 
+  /* 属性与时钟以蓝图为准：不同书的世界观不一样，硬编码一套只会显示成 11/10 这种怪数。 */
+  const statDefs =
+    blueprint && blueprint.systems.stats.length
+      ? blueprint.systems.stats.map((s) => ({ key: s.key, label: s.label, max: s.max }))
+      : DEFAULT_STATS.map((s) => ({ key: s.key, label: s.label, max: s.max }))
+  const clockDefs =
+    blueprint && blueprint.systems.clocks.length
+      ? blueprint.systems.clocks.map((c) => ({ key: c.key, label: c.label, max: c.max }))
+      : DEFAULT_CLOCKS.map((c) => ({ key: c.key, label: CLOCK_LABEL[c.key] ?? c.label, max: c.max }))
+
   /* 这一屏还剩多少原文没翻：读完了才给选项，不给玩家「还没看就先选」的机会。 */
   const livePassage = latest ? latest.passage : opening?.passage ?? []
-  const pages = Math.max(1, Math.ceil(livePassage.length / PAGE))
+  const breaks = pageBreaks(livePassage)
+  const pages = Math.max(1, breaks.length)
   const stillReading = !ending && readPage < pages
-  const shownParas = Math.min(livePassage.length, readPage * PAGE)
+  const shownParas = breaks[Math.min(readPage, pages) - 1] ?? livePassage.length
 
   useEffect(() => {
     setReadPage(1)
@@ -364,13 +398,13 @@ export default function Game({ projectId, onBack }: Props) {
                   </div>
                 </div>
                 <div className="stats">
-                  {DEFAULT_STATS.map((s) => (
+                  {statDefs.map((s, i) => (
                     <Meter
                       key={s.key}
                       label={s.label}
                       value={state?.stats[s.key] ?? 0}
                       max={s.max}
-                      tone={s.key === 'will' ? 'will' : s.key === 'insight' ? 'jade' : 'gold'}
+                      tone={s.key === 'will' ? 'will' : s.key === 'insight' || i === 2 ? 'jade' : 'gold'}
                     />
                   ))}
                 </div>
@@ -383,10 +417,10 @@ export default function Game({ projectId, onBack }: Props) {
                   <h4>情势</h4>
                 </div>
                 <div className="stats">
-                  {DEFAULT_CLOCKS.map((c) => (
+                  {clockDefs.map((c) => (
                     <Meter
                       key={c.key}
-                      label={CLOCK_LABEL[c.key] ?? c.label}
+                      label={c.label}
                       value={state.clocks[c.key] ?? 0}
                       max={c.max}
                       tone={c.key === 'danger' ? 'red' : 'gold'}
@@ -465,7 +499,7 @@ export default function Game({ projectId, onBack }: Props) {
                   <>
                     <div className="composer-head">
                       <span>
-                        读到第 {Math.min(readPage * PAGE, livePassage.length)} / {livePassage.length} 段
+                        读到第 {shownParas} / {livePassage.length} 段
                       </span>
                       <span className="muted small">按空格或回车继续</span>
                     </div>

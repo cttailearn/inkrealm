@@ -28,8 +28,14 @@ export function splitNovel(raw: string): Chapter[] {
     }
     const head = (m[1] ?? '').trim()
     const tail = (m[2] ?? '').trim()
-    const title = tail ? `${head} ${tail}` : head
-    marks.push({ start: index, title: title.replace(/^#+\s*/, '').slice(0, 30) })
+    // 标题里只要名字：「第一章 舔狗系统」→「舔狗系统」；界面上会自己补「第 N 章」
+    const bare = head
+      .replace(/^第\s*[0-9一二三四五六七八九十百千零两]{1,6}\s*[章回节幕卷篇]\s*/, '')
+      .replace(/^Chapter\s+[0-9]{1,3}\s*/i, '')
+      .replace(/^#+\s*/, '')
+      .trim()
+    const title = tail || bare
+    marks.push({ start: index, title: title.slice(0, 30) })
   }
 
   if (marks.length >= 2) {

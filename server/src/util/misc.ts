@@ -80,11 +80,39 @@ export function splitSentences(text: string): string[] {
   return out
 }
 
+const PARA_END = /[。！？…”」』.!?]+$/
+
+/**
+ * 切成自然段。
+ *
+ * 中文网文几乎都是「一行一段」，但导出的 txt 也常有硬换行（一句被折成两三行），
+ * 所以不能只看空行。这里的判据是：上一行以句末标点收尾、或本行以引号开口，
+ * 才算新段落；否则认为是同段被折断，拼回去。
+ */
 export function paragraphs(text: string): string[] {
-  return text
-    .split(/\n\s*\n/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const lines = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^[\s　]+/, '').trimEnd())
+    .filter((line) => line.trim().length > 0)
+
+  const out: string[] = []
+  let buf = ''
+  for (const line of lines) {
+    if (!buf) {
+      buf = line.trim()
+      continue
+    }
+    const startsQuote = /^[“「『"]/.test(line)
+    if (PARA_END.test(buf.trim()) || startsQuote) {
+      out.push(buf.trim())
+      buf = line.trim()
+    } else {
+      buf += line.trim()
+    }
+  }
+  if (buf.trim()) out.push(buf.trim())
+  return out
 }
 
 /** 只保留题名里适合做文件名的字符 */

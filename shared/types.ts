@@ -199,6 +199,8 @@ export interface Branch {
 
 export interface SourceRef {
   chapter: number
+  /** 这一场跨越到第几章（与 chapter 相同时省略） */
+  chapterTo?: number
   title: string
   excerpt: string
 }
@@ -357,6 +359,10 @@ export interface AgentTrace {
   /** 该智能体的原始输出（已截断），供调试面板 */
   raw: string
   ok: boolean
+  /** 模型停止原因；空输出时靠它判断是预算耗尽还是模型真没说话 */
+  stopReason?: string
+  /** 本次调用消耗的 token 总数 */
+  tokens?: number
 }
 
 /** 参与编译的智能体标识；游玩期不调用任何智能体 */

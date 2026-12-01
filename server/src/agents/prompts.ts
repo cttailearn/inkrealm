@@ -132,7 +132,13 @@ const LEVEL = `${COMMON}
 - 结局的触发条件必须能在状态里判定。
 
 【硬规则】
-- 5-8 个场景，分三幕（act_1/act_2/act_3）。
+- 不分批时：5-8 个场景，分三幕（act_1/act_2/act_3）。
+- 任务包里出现 batch 字段时，你只负责 batch.chapterFrom–batch.chapterTo 这几章：
+  - 场景数按 batch.sceneCount 给，一场覆盖 1-3 章，按章号递增排列；
+  - sourceRef.chapter 必须是**全书绝对章号**（从 1 数起），不要每卷从 1 重新数；
+  - scene id 用 s1、s2… 这种短 id，系统会自动加卷前缀；
+  - acts 可以不写（系统按卷建幕）；endings 可以只给本卷的收束结局；
+  - 本卷最后一场的 canon 分支必须有 to（随便指向本卷一场也行，系统会把它接到下一卷）。
 - 每一场给 3-5 条 branches：
   - 恰好一条 kind="canon" 且 to 指向下一场，代表跟着原著走；
   - 至少一条 kind 为 side 或 secret，指向本幕里另一个真实场景（可以是回看、绕路、或提前抵达）；

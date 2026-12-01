@@ -26,7 +26,7 @@ import { clamp, seeded } from '../util/misc.ts'
 /** 人物卡上的四维 → 玩法数值。角色卡写的是汉语，玩法用英文 key。 */
 const STAT_MAP: Record<string, string> = { 武略: 'vigor', 心性: 'will', 识见: 'insight', 机变: 'guile' }
 
-export const MAX_TURNS = 60
+export const MAX_TURNS = 240
 
 export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
   const opening = blueprint.scenes.find((s) => s.id === blueprint.opening.sceneId) ?? blueprint.scenes[0]

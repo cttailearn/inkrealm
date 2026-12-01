@@ -76,9 +76,10 @@ function extractLines(text: string, byName: Map<string, string>, playerName: str
 /**
  * 给每一场挂上原文段落与对白。
  *
- * 分配规则：场景按顺序映射到章节（优先用关卡设计师给的 sourceRef.chapter），
- * 然后把该章段落按场数均分——同一章里先出现的场次先读到前面的段落，
- * 因此「顺着原典」这条路读下来，就是从头到尾把原文读一遍。
+ * 分配规则：先按关卡设计师给的 sourceRef.chapter 把场景排成书里的顺序，
+ * 再把整本书的段落按顺序切成与场次数相同、大小尽量相等的若干段——
+ * 一场一段，首尾相接、不重不漏。所以顺着「原典」这条路读下去，
+ * 就是把这本书从头到尾读一遍，一页都不会少。
  */
 export function attachPassages(
   blueprint: Blueprint,
@@ -102,63 +103,55 @@ export function attachPassages(
       .filter(Boolean),
   )
 
-  const total = Math.max(1, chapters.length)
-  const sceneChapter = new Map<string, number>()
-  blueprint.scenes.forEach((sc, i) => {
-    const hinted = sc.sourceRef?.chapter
-    const idx =
-      typeof hinted === 'number' && hinted >= 1 && hinted <= chapters.length
-        ? hinted - 1
-        : Math.min(total - 1, Math.floor((i * total) / Math.max(1, blueprint.scenes.length)))
-    sceneChapter.set(sc.id, idx)
+  /** 整本书的段落流：每段记住自己来自第几章。 */
+  const flat: { text: string; chapter: number }[] = []
+  chapterParas.forEach((paras, idx) => {
+    for (const text of paras) flat.push({ text, chapter: idx })
   })
 
-  /** 章内场次分组，用来把该章段落均分给这些场。 */
-  const byChapter = new Map<number, string[]>()
-  for (const sc of blueprint.scenes) {
-    const idx = sceneChapter.get(sc.id) ?? 0
-    const list = byChapter.get(idx) ?? []
-    list.push(sc.id)
-    byChapter.set(idx, list)
-  }
+  /** 场景按书里的先后排序：优先 sourceRef.chapter，缺了就按比例估算。 */
+  const total = Math.max(1, chapters.length)
+  const order = blueprint.scenes.map((sc, i) => {
+    const hinted = sc.sourceRef?.chapter
+    const chapter =
+      typeof hinted === 'number' && hinted >= 1 && hinted <= chapters.length
+        ? hinted
+        : Math.min(total, Math.floor((i * total) / Math.max(1, blueprint.scenes.length)) + 1)
+    return { scene: sc, chapter, i }
+  })
+  order.sort((a, b) => a.chapter - b.chapter || a.i - b.i)
 
-  const parasOfScene = new Map<string, string[]>()
-  for (const [idx, sceneIds] of byChapter) {
-    const paras = chapterParas[idx] ?? []
-    let cursor = 0
-    sceneIds.forEach((sceneId, order) => {
-      const left = sceneIds.length - order
-      const take = Math.max(1, Math.ceil((paras.length - cursor) / left))
-      parasOfScene.set(sceneId, paras.slice(cursor, cursor + take))
-      cursor += take
-    })
-  }
-
+  const n = order.length
+  const base = Math.floor(flat.length / Math.max(1, n))
+  const extra = flat.length % Math.max(1, n)
+  let cursor = 0
+  const emptyScenes: string[] = []
   let paragraphCount = 0
   let lineCount = 0
-  const emptyScenes: string[] = []
-  for (const scene of blueprint.scenes) {
-    const paras = (parasOfScene.get(scene.id) ?? []).filter(Boolean)
+
+  order.forEach(({ scene }, k) => {
+    const take = base + (k < extra ? 1 : 0)
+    const chunk = flat.slice(cursor, cursor + take)
+    cursor += take
+    const paras = chunk.map((x) => x.text)
     scene.passage = paras
-    const text = paras.join('\n')
-    scene.lines = text ? extractLines(text, byName, playerName) : []
+    scene.lines = paras.length ? extractLines(paras.join('\n'), byName, playerName) : []
     paragraphCount += paras.length
     lineCount += scene.lines.length
     if (!paras.length) emptyScenes.push(scene.id)
-  }
-
-  /* 没分到原文的场次（比如关卡设计师多切了几场）：拿整本书里第一段够长的句子兜底 */
-  const allParas = chapterParas.flat()
-  for (const id of emptyScenes) {
-    const scene = blueprint.scenes.find((s) => s.id === id)
-    if (!scene) continue
-    const fallback = allParas.find((p) => p.length >= 40)
-    if (!fallback) break
-    scene.passage = [fallback]
-    scene.lines = extractLines(fallback, byName, playerName)
-    paragraphCount += 1
-    lineCount += scene.lines.length
-  }
+    else {
+      const first = chunk[0]!
+      const last = chunk[chunk.length - 1]!
+      const from = first.chapter + 1
+      const to = last.chapter + 1
+      scene.sourceRef = {
+        chapter: from,
+        ...(to > from ? { chapterTo: to } : {}),
+        title: chapters[first.chapter]?.title ?? '',
+        excerpt: truncate(paras[0]!, 200),
+      }
+    }
+  })
 
   return {
     scenes: blueprint.scenes.length,

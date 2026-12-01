@@ -44,7 +44,7 @@ function makeCustom(baseUrl: string, modelId: string, label: string): { provider
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: false,
     contextWindow: 128_000,
-    maxTokens: 8_192,
+    maxTokens: 32_768,
   } as unknown as Model<Api>
 
   const provider = createProvider({

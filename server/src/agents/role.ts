@@ -89,9 +89,11 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
 
   const messages = agent.state.messages ?? []
   let text = ''
+  let lastAssistant: AssistantMessage | undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]!
     if (msg.role === 'assistant') {
+      lastAssistant = msg as AssistantMessage
       text = textOf(msg)
       if (text) break
     }
@@ -107,6 +109,8 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     outputChars: text.length,
     raw: text.slice(0, options.rawLimit ?? 4000),
     ok: !failure && Boolean(text),
+    ...(lastAssistant?.stopReason ? { stopReason: String(lastAssistant.stopReason) } : {}),
+    ...(lastAssistant?.usage?.totalTokens ? { tokens: lastAssistant.usage.totalTokens } : {}),
   }
 
   if (options.signal?.aborted) throw new RoleError('已取消', options.agent)
@@ -118,7 +122,10 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 返回错误：${agent.state.errorMessage}`, options.agent)
   }
   if (!text.trim()) {
-    throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 没有返回任何内容`, options.agent)
+    const why = lastAssistant
+      ? `（stop=${String(lastAssistant.stopReason ?? '?')}，tokens=${lastAssistant.usage?.totalTokens ?? '?'}）`
+      : ''
+    throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 没有返回任何内容${why}`, options.agent)
   }
   return { text, trace }
 }
@@ -130,6 +137,11 @@ export interface AskJsonOptions<T> extends Omit<RoleRunOptions, 'agent'> {
   /** 失败了带着错误信息重试的次数 */
   retries?: number
 }
+
+/** 网络抖动、限流、网关 5xx：这些错不该让整次编译翻车，等一会儿再问一遍。 */
+const TRANSIENT =
+  /(connect timeout|timed out|timeout|econnreset|econnrefused|etimedout|socket hang up|fetch failed|network|429|500|502|503|504|internal server error|bad gateway|service unavailable|overloaded)/i
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export interface AskJsonResult<T> {
   value: T
@@ -149,7 +161,19 @@ export async function askJson<T>(options: AskJsonOptions<T>): Promise<AskJsonRes
   let inputChars = options.user.length
 
   for (let attempt = 1; attempt <= retries + 1; attempt++) {
-    const res = await runRole({ ...options, user: promptText })
+    let res: RoleRunResult
+    try {
+      res = await runRole({ ...options, user: promptText })
+    } catch (err) {
+      // 网络抖动 / 限流：同一个问题再问一遍，最多三次
+      const msg = err instanceof Error ? err.message : String(err)
+      const transient = TRANSIENT.test(msg)
+      if (transient && attempt <= retries) {
+        await sleep(1200 * attempt * attempt)
+        continue
+      }
+      throw err
+    }
     lastTrace = res.trace
     const parsed = parseJsonLoose(res.text)
     const value = parsed ? options.coerce(asRecord(parsed) ?? {}) : null

@@ -25,7 +25,7 @@ import type {
 import { AGENT_NAMES, STEP_LABELS } from '../../../shared/types.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
-import { askJson } from '../agents/role.ts'
+import { askJson, pMap } from '../agents/role.ts'
 import { roleSystem } from '../agents/prompts.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
@@ -42,7 +42,7 @@ import {
   type WorldOut,
 } from './coerce.ts'
 import { readMeta, writeBlueprint, writeBible, writeMeta, writeNovel } from '../store/projects.ts'
-import { nowIso, truncate } from '../util/misc.ts'
+import { nowIso, paragraphs, truncate } from '../util/misc.ts'
 
 const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
   { id: 'ingest', agent: 'splitter', desc: '读入原文，统计规模' },
@@ -58,6 +58,94 @@ const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
 
+type LevelOut = NonNullable<ReturnType<typeof coerceLevel>>
+
+/**
+ * 把分批编译出来的若干卷拼成一本完整蓝图。
+ *
+ * 关键约束：每一卷内部按章号排好序，「原典」这条路必须一场接一场地串下去，
+ * 卷与卷之间也要接上——否则读者会在某一场卡住，书就读不完了。
+ */
+function mergeBatches(parts: LevelOut[]): LevelOut {
+  const scenes = parts.flatMap((p) => p.scenes)
+  const acts = parts.flatMap((p) => p.acts)
+  const endings: LevelOut['endings'] = []
+  for (const part of parts) {
+    for (const e of part.endings) {
+      if (endings.length >= 6) break
+      if (endings.some((x) => x.title === e.title)) continue
+      endings.push({ ...e, id: endings.some((x) => x.id === e.id) ? `${e.id}_${endings.length}` : e.id })
+    }
+  }
+  if (endings.length < 2) {
+    endings.push({ id: 'ending_good', title: '读到最后一页', kind: 'good', condition: '走到终章', epilogue: '你在最后一页停下。' })
+    endings.push({ id: 'ending_bad', title: '中途合上书', kind: 'bad', condition: '元气耗尽', epilogue: '书还摊开在那一页。' })
+  }
+
+  /* 每一卷按章号排出阅读顺序 */
+  const byAct = new Map<string, typeof scenes>()
+  for (const scene of scenes) {
+    const list = byAct.get(scene.actId) ?? []
+    list.push(scene)
+    byAct.set(scene.actId, list)
+  }
+  const readingOrder: typeof scenes = []
+  for (const act of acts) {
+    const list = byAct.get(act.id) ?? []
+    list.sort((a, b) => (a.sourceRef?.chapter ?? 0) - (b.sourceRef?.chapter ?? 0))
+    readingOrder.push(...list)
+    act.sceneIds = list.map((s) => s.id)
+    act.chapterRange = [list[0]?.sourceRef?.chapter ?? 1, list[list.length - 1]?.sourceRef?.chapter ?? 1]
+  }
+
+  /* 原典链路：i → i+1，跨卷也要接上；最后一场留在终章，由结局判定收尾 */
+  for (let i = 0; i < readingOrder.length - 1; i++) {
+    const cur = readingOrder[i]!
+    const next = readingOrder[i + 1]!
+    const canon = cur.branches.find((b) => b.kind === 'canon')
+    if (canon && canon.to === next.id) continue
+    const label = next.title ? `继续读下去：${next.title}` : '继续读下去'
+    if (canon) {
+      canon.to = next.id
+      canon.text = label
+      canon.covers = []
+    } else {
+      cur.branches.unshift({
+        id: `br_${cur.id}_canon`,
+        text: label,
+        intent: '顺着原典往下读',
+        kind: 'canon',
+        to: next.id,
+        covers: [],
+      })
+    }
+  }
+  for (const scene of scenes) {
+    scene.branches = scene.branches.filter((b) => b.to !== scene.id || b.kind !== 'canon')
+    if (!scene.branches.length) {
+      scene.branches.push({
+        id: `br_${scene.id}_wait`,
+        text: '在这里停一会儿',
+        intent: '停留',
+        kind: 'canon',
+        to: scene.id,
+        covers: [],
+      })
+    }
+  }
+
+  const first = parts[0]!
+  return {
+    acts,
+    scenes,
+    endings: endings.slice(0, 6),
+    systems: first.systems,
+    opening: first.opening,
+    victory: parts.map((p) => p.victory).find((v) => v && v.length > 4) ?? '走到终章并作出选择。',
+    defeat: parts.map((p) => p.defeat).find((v) => v && v.length > 4) ?? '元气耗尽，或危机累积到极限。',
+  }
+}
+
 export interface CompileOptions {
   meta: ProjectMeta
   text: string
@@ -68,9 +156,22 @@ export interface CompileOptions {
   onProgress?: (progress: number, label: string) => void
 }
 
-/** 章节载荷：每章截断，避免把整本书塞进上下文。 */
-function chapterPayload(chapters: Chapter[], perChapter = 1400) {
-  return chapters.map((c) => ({ index: c.index, title: c.title, text: truncate(c.text, perChapter) }))
+/** 章节载荷：大书抽样，避免把整本书塞进上下文。 */
+function chapterPayload(chapters: Chapter[], perChapter = 900, maxChapters = 12) {
+  const make = (list: Chapter[], flag: boolean) =>
+    list.map((c) => ({ index: c.index, title: c.title, text: truncate(c.text, perChapter), ...(flag ? { sampled: true } : {}) }))
+  if (chapters.length <= maxChapters) return make(chapters, false)
+  const picks = new Set<number>([0, chapters.length - 1])
+  const step = (chapters.length - 1) / Math.max(1, maxChapters - 1)
+  for (let i = 0; picks.size < maxChapters && i <= maxChapters * 2; i++) picks.add(Math.round(i * step))
+  const list = Array.from(picks)
+    .filter((i) => i >= 0 && i < chapters.length)
+    .sort((a, b) => a - b)
+    .slice(0, maxChapters)
+  return make(
+    list.map((i) => chapters[i]!),
+    true,
+  )
 }
 
 function compactAnalysis(a: Analysis) {
@@ -108,6 +209,10 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   const publish = () => emit({ type: 'state', state: snapshot() })
   const stepRef = (id: string) => steps.find((s) => s.id === id)!
   const rnd = () => Math.floor(Math.random() * 360)
+  let spentTokens = 0
+  const spend = (trace: { tokens?: number }) => {
+    spentTokens += trace.tokens ?? 0
+  }
 
   async function step<T>(id: string, agent: AgentKey, fn: () => Promise<T>): Promise<T> {
     const ref = stepRef(id)
@@ -145,7 +250,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   const raw = options.text.trim()
   await step('ingest', 'splitter', async () => {
     const cjk = raw.replace(/\s+/g, '').length
-    log('splitter', 'info', `原文 ${cjk} 字，${raw.split(/\n{2,}/).length} 个自然段`)
+    log('splitter', 'info', `原文 ${cjk} 字，${paragraphs(raw).length} 个自然段`)
     return cjk
   })
 
@@ -183,6 +288,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
         retries: 1,
         ...(signal ? { signal } : {}),
       })
+      spend(res.trace)
       log('compiler', 'info', `判定：${res.value.genre.join(' / ')} · ${res.value.tone}`)
       log('compiler', 'artifact', `一句话：${res.value.logline}`)
       return res.value
@@ -214,6 +320,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       coerce: (v) => coerceWorld(v),
       ...(signal ? { signal } : {}),
     })
+    spend(res.trace)
     log('worldsmith', 'info', `${res.value.world.name} · ${res.value.world.factions.length} 方势力 · ${res.value.world.rules.length} 条规矩`)
     artifact('world', `${res.value.world.name}\n${res.value.world.synopsis}`)
     return res.value
@@ -235,6 +342,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       coerce: (v) => coerceCast(v, analysis.names.slice(0, 6).map((x) => x.name)),
       ...(signal ? { signal } : {}),
     })
+    spend(res.trace)
     log('castforge', 'info', `铸造 ${res.value.length} 人：${res.value.map((c) => c.name).join('、')}`)
     artifact('cast', res.value.map((c) => `${c.name}（${c.title}）— ${c.motivation}`).join('\n'))
     return res.value
@@ -255,31 +363,92 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       coerce: (v) => coerceMap(v),
       ...(signal ? { signal } : {}),
     })
+    spend(res.trace)
     log('cartographer', 'info', `${res.value.length} 个地点，${res.value.reduce((n, l) => n + l.connections.length, 0)} 条通路`)
     artifact('map', res.value.map((l) => `${l.name}（危险 ${l.danger}）→ ${l.connections.join('、') || '死路'}`).join('\n'))
     return res.value
   })
 
   /* ── 6. 关卡 ── */
+  // 一次让模型写 12 场，输出窗口会被思维链吃穿（实测 stop=length）。所以：
+  // 6 章一卷、最多 6 场；某一卷失败就把它对半劈开重来——长书宁可多问几次，也不要翻车。
+  const CHAPTERS_PER_CALL = 6
   const level = await step('level', 'levelwright', async () => {
-    const res = await askJson({
-      backend,
-      agent: 'levelwright',
-      system: roleSystem('levelwright'),
-      user: JSON.stringify({
-        task: 'level',
-        ...base,
-        world: { name: worldOut.world.name, rules: worldOut.world.rules, conflicts: worldOut.world.conflicts },
-        characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role, motivation: c.motivation })),
-        locations: locations.map((l) => ({ id: l.id, name: l.name, danger: l.danger })),
-      }),
-      coerce: (v) => coerceLevel(v),
-      ...(signal ? { signal } : {}),
+    const total = chapters.length
+    const batchCount = Math.max(1, Math.ceil(total / CHAPTERS_PER_CALL))
+    const size = Math.max(1, Math.ceil(total / batchCount))
+    const spans: Array<[number, number]> = []
+    for (let from = 0; from < total; from += size) spans.push([from, Math.min(total, from + size)])
+
+    const planSlice = async (from: number, to: number, depth: number): Promise<LevelOut> => {
+      const slice = chapters.slice(from, to)
+      const sceneHint = Math.max(2, Math.min(6, slice.length))
+      const tag = `第 ${from + 1}–${to} 章`
+      try {
+        const res = (await askJson({
+          backend,
+          agent: 'levelwright',
+          system: roleSystem('levelwright'),
+          user: JSON.stringify({
+            task: 'level',
+            title: meta.title,
+            author: meta.author,
+            batch: {
+              index: depth + 1,
+              count: batchCount,
+              chapterFrom: from + 1,
+              chapterTo: to,
+              sceneCount: sceneHint,
+              note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
+            },
+            chapters: chapterPayload(slice, 1500, Math.min(CHAPTERS_PER_CALL, slice.length)),
+            analysis: compactAnalysis(analysis),
+            genre: metaOut.genre,
+            tone: metaOut.tone,
+            world: { name: worldOut.world.name, rules: worldOut.world.rules, conflicts: worldOut.world.conflicts },
+            characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role, motivation: c.motivation })),
+            locations: locations.map((l) => ({ id: l.id, name: l.name, danger: l.danger })),
+          }),
+          coerce: (v) =>
+            coerceLevel(v, {
+              idPrefix: `c${from + 1}_`,
+              actId: `act_${from + 1}`,
+              actTitle: `第 ${from + 1}–${to} 章`,
+              maxScenes: sceneHint + 3,
+            }) as LevelOut | null,
+          ...(signal ? { signal } : {}),
+        })) as unknown as { value: LevelOut; attempts: number; trace: { tokens?: number } }
+        spend(res.trace)
+        const v = res.value
+        log(
+          'levelwright',
+          'info',
+          `${tag}：${v.scenes.length} 场 / ${v.scenes.reduce((n, s) => n + s.branches.length, 0)} 条选项 · ${(res.trace.tokens ?? 0).toLocaleString()} tokens${res.attempts > 1 ? ` · 修复 ${res.attempts - 1} 次` : ''}`,
+        )
+        return v
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 90) : '未知错误'
+        if (to - from > 2 && depth < 4) {
+          const mid = Math.floor((from + to) / 2)
+          log('levelwright', 'warn', `${tag} 失败（${msg}），劈成两半重来`)
+          const left = await planSlice(from, mid, depth + 1)
+          const right = await planSlice(mid, to, depth + 1)
+          return { ...mergeBatches([left, right]), acts: [...left.acts, ...right.acts] }
+        }
+        throw err
+      }
+    }
+
+    // 长书分批；两卷并发，否则一百章要等到天荒地老
+    const parts = await pMap(spans, spans.length > 1 ? 2 : 1, ([from, to], i) => {
+      if (spans.length > 1) log('levelwright', 'info', `第 ${i + 1}/${spans.length} 卷：第 ${from + 1}–${to} 章`)
+      return planSlice(from, to, 0)
     })
-    const value = res.value
-    log('levelwright', 'info', `${value.acts.length} 幕 / ${value.scenes.length} 场 / ${value.endings.length} 个结局`)
-    artifact('level', value.scenes.map((s) => `[${s.actId}] ${s.title} — ${s.objective}`).join('\n'))
-    return value
+
+    const merged = mergeBatches(parts)
+    log('levelwright', 'info', `${merged.acts.length} 幕 / ${merged.scenes.length} 场 / ${merged.endings.length} 个结局`)
+    artifact('level', merged.scenes.map((s) => `[${s.actId}] ${s.title} — ${s.objective}`).join('\n'))
+    return merged
   })
 
   /* ── 7. 装订原文 ── */
@@ -346,6 +515,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       ...(signal ? { signal } : {}),
     })
     issues = res.value
+    spend(res.trace)
     if (!issues.length) log('arbiter', 'info', '没有发现结构性问题')
     for (const issue of issues.slice(0, 6)) {
       log('arbiter', issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warn' : 'info', `[${issue.target}] ${issue.message} → ${issue.fix}`)
@@ -399,6 +569,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     }
     writeMeta(done)
     log('compiler', 'artifact', `蓝图已落盘：${blueprint.scenes.length} 场，${blueprint.endings.length} 结局`)
+    if (spentTokens) log('compiler', 'info', `本次编译一共用了 ${spentTokens.toLocaleString()} tokens（游玩期不会再有任何模型调用）`)
     return done
   })
 
