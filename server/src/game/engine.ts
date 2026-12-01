@@ -1,0 +1,291 @@
+/**
+ * 玩法引擎（纯函数 + 少量状态辅助）
+ *
+ * 这里没有智能体：只有状态、数值、检定与结局判定。智能体负责决定「发生了什么」，
+ * 这一层负责决定「这件事在数值上意味着什么，以及什么时候算结束」。
+ * 把两者分开，才能让规则可预测、可测试。
+ */
+
+import type {
+  Blueprint,
+  Character,
+  CheckOutcome,
+  Choice,
+  Ending,
+  GameLocation,
+  GameState,
+  NpcLine,
+  Scene,
+  StateDelta,
+  WorldBible,
+} from '../../../shared/types.ts'
+import { clamp, seeded } from '../util/misc.ts'
+
+/** 人物卡上的四维 → 玩法数值。角色卡写的是汉语，玩法用英文 key。 */
+const STAT_MAP: Record<string, string> = { 武略: 'vigor', 心性: 'will', 识见: 'insight', 机变: 'guile' }
+
+export const MAX_TURNS = 60
+
+export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
+  const opening = blueprint.scenes.find((s) => s.id === blueprint.opening.sceneId) ?? blueprint.scenes[0]
+  const stats: Record<string, number> = {}
+  for (const def of blueprint.systems.stats) stats[def.key] = def.start
+  const clocks: Record<string, number> = {}
+  for (const def of blueprint.systems.clocks) clocks[def.key] = def.start
+
+  const player = bible.characters.find((c) => c.role === 'player') ?? bible.characters[0]
+  if (player) {
+    for (const [cn, key] of Object.entries(STAT_MAP)) {
+      const def = blueprint.systems.stats.find((s) => s.key === key)
+      if (!def) continue
+      const sheet = player.stats[cn]
+      if (typeof sheet === 'number') {
+        stats[key] = clamp(Math.round(def.min + (sheet / 9) * (def.max - def.min)), def.min, def.max)
+      }
+    }
+  }
+
+  const agenda = opening ? [opening.objective] : []
+  return {
+    turn: 0,
+    actId: opening?.actId ?? blueprint.acts[0]?.id ?? 'act_1',
+    sceneId: opening?.id ?? blueprint.scenes[0]?.id ?? 'scene_1',
+    locationId: opening?.locationId ?? bible.locations[0]?.id ?? 'loc_1',
+    stats,
+    clocks,
+    inventory: [],
+    flags: {},
+    relations: {},
+    agenda,
+    foreshadow: [],
+    visitedScenes: opening ? [opening.id] : [],
+  }
+}
+
+export function statDefs(blueprint: Blueprint) {
+  return blueprint.systems.stats
+}
+
+export function clockDefs(blueprint: Blueprint) {
+  return blueprint.systems.clocks
+}
+
+export function scene(blueprint: Blueprint, id: string): Scene | undefined {
+  return blueprint.scenes.find((s) => s.id === id)
+}
+
+export function currentScene(blueprint: Blueprint, state: GameState): Scene {
+  return scene(blueprint, state.sceneId) ?? blueprint.scenes[0]!
+}
+
+export function location(bible: WorldBible, id: string): GameLocation | undefined {
+  return bible.locations.find((l) => l.id === id)
+}
+
+export function character(bible: WorldBible, id: string): Character | undefined {
+  return bible.characters.find((c) => c.id === id)
+}
+
+/** 当前场景的出口，转成可点的选项。 */
+export function exitChoices(blueprint: Blueprint, state: GameState): Choice[] {
+  const here = currentScene(blueprint, state)
+  return here.exits.slice(0, 3).map((exit, i) => {
+    const target = scene(blueprint, exit.to)
+    const label = (exit.label || '').trim()
+    const text = label && target && !label.includes(target.title) ? `${label}——${target.title}` : label || (target ? `前往${target.title}` : '继续往前')
+    return {
+      id: `exit_${i + 1}`,
+      text,
+      intent: '移动',
+    }
+  })
+}
+
+export interface RollOptions {
+  /** 随机种子：同一回合重放结果一致，便于调试与复现 */
+  seed: string
+  stat: string
+  dc: number
+  state: GameState
+}
+
+/** 20 面骰 + 属性修正 vs 难度。属性越高越稳，但永远有翻车的可能。 */
+export function roll({ seed, stat, dc, state }: RollOptions): CheckOutcome {
+  const rng = seeded(seed)
+  const roll = 1 + Math.floor(rng() * 20)
+  const value = state.stats[stat] ?? 5
+  const total = roll + Math.round(value / 2)
+  const success = roll === 20 ? true : roll === 1 ? false : total >= dc
+  const label = statLabel(stat)
+  return {
+    stat,
+    label,
+    roll,
+    dc,
+    total,
+    success,
+    note: roll === 20 ? '天命站在你这边。' : roll === 1 ? '最坏的那种可能发生了。' : success ? '勉强撑住。' : '差了一口气。',
+  }
+}
+
+function statLabel(stat: string): string {
+  switch (stat) {
+    case 'vigor':
+      return '元气'
+    case 'will':
+      return '心志'
+    case 'insight':
+      return '洞察'
+    case 'guile':
+      return '机变'
+    default:
+      return stat
+  }
+}
+
+/** 把 delta 落到状态上，返回新状态（不修改入参）。所有数值都会夹到合法区间。 */
+export function applyDelta(state: GameState, delta: StateDelta, blueprint: Blueprint): GameState {
+  const next: GameState = {
+    ...state,
+    stats: { ...state.stats },
+    clocks: { ...state.clocks },
+    inventory: state.inventory.map((i) => ({ ...i })),
+    flags: { ...state.flags },
+    relations: { ...state.relations },
+    agenda: state.agenda.slice(),
+    foreshadow: state.foreshadow.slice(),
+    visitedScenes: state.visitedScenes.slice(),
+  }
+
+  for (const [key, value] of Object.entries(delta.stats ?? {})) {
+    const def = blueprint.systems.stats.find((s) => s.key === key)
+    const fallback = def ?? { min: 0, max: 10 }
+    next.stats[key] = clamp((next.stats[key] ?? 0) + value, fallback.min, fallback.max)
+  }
+  for (const [key, value] of Object.entries(delta.clocks ?? {})) {
+    const def = blueprint.systems.clocks.find((c) => c.key === key)
+    next.clocks[key] = clamp((next.clocks[key] ?? 0) + value, 0, def?.max ?? 10)
+  }
+  for (const add of delta.inventoryAdd ?? []) {
+    const found = next.inventory.find((i) => i.itemId === add.itemId)
+    if (found) found.qty += add.qty
+    else next.inventory.push({ itemId: add.itemId, qty: add.qty })
+  }
+  for (const rm of delta.inventoryRemove ?? []) {
+    const found = next.inventory.find((i) => i.itemId === rm.itemId)
+    if (!found) continue
+    found.qty -= rm.qty
+    if (found.qty <= 0) next.inventory = next.inventory.filter((i) => i.itemId !== rm.itemId)
+  }
+  for (const [key, value] of Object.entries(delta.flags ?? {})) next.flags[key] = value
+  for (const [key, value] of Object.entries(delta.relations ?? {})) {
+    next.relations[key] = clamp((next.relations[key] ?? 0) + value, -5, 5)
+  }
+  if (delta.agendaAdd?.length) {
+    for (const item of delta.agendaAdd) if (!next.agenda.includes(item)) next.agenda.push(item)
+  }
+  if (delta.agendaDone?.length) {
+    next.agenda = next.agenda.filter((item) => !delta.agendaDone!.some((done) => item.includes(done) || done.includes(item)))
+  }
+  if (delta.foreshadowAdd?.length) {
+    for (const hook of delta.foreshadowAdd) if (!next.foreshadow.includes(hook)) next.foreshadow.push(hook)
+    next.foreshadow = next.foreshadow.slice(-6)
+  }
+  if (delta.sceneId && scene(blueprint, delta.sceneId)) moveTo(next, blueprint, delta.sceneId)
+  if (delta.endingId) next.endingId = delta.endingId
+  return next
+}
+
+/** 移动：同步场景 / 幕 / 地点 / 已访记录 / 目标。 */
+export function moveTo(state: GameState, blueprint: Blueprint, sceneId: string): GameState {
+  const target = scene(blueprint, sceneId)
+  if (!target) return state
+  state.sceneId = target.id
+  state.actId = target.actId
+  state.locationId = target.locationId
+  if (!state.visitedScenes.includes(target.id)) state.visitedScenes.push(target.id)
+  if (!state.agenda.includes(target.objective)) state.agenda = [target.objective, ...state.agenda].slice(0, 5)
+  return state
+}
+
+export interface EndingHit {
+  ending: Ending
+  reason: string
+}
+
+/** 结局判定：数值崩盘 / 危机满 / 走到终幕 / 超时。 */
+export function checkEnding(blueprint: Blueprint, state: GameState): EndingHit | null {
+  const pick = (kind: Ending['kind'], fallback: string, reason: string): EndingHit | null => {
+    const ending = blueprint.endings.find((e) => e.kind === kind) ?? blueprint.endings.find((e) => e.kind === 'neutral') ?? blueprint.endings[0]
+    return ending ? { ending, reason } : { ending: { id: 'ending_none', title: fallback, kind, condition: reason, epilogue: reason }, reason }
+  }
+
+  if (state.endingId) {
+    const found = blueprint.endings.find((e) => e.id === state.endingId)
+    if (found) return { ending: found, reason: '司命判定故事走到尽头' }
+  }
+
+  for (const def of blueprint.systems.stats) {
+    if ((state.stats[def.key] ?? def.min) <= def.min) return pick('bad', '力竭', `${def.label}耗尽了`)
+  }
+  for (const def of blueprint.systems.clocks) {
+    if ((state.clocks[def.key] ?? 0) >= def.max) {
+      const bad = blueprint.endings.some((e) => e.kind === 'bad')
+      if (bad) return pick('bad', '危机临头', `${def.label}积累到了极限`)
+    }
+  }
+
+  const lastAct = blueprint.acts[blueprint.acts.length - 1]
+  if (lastAct) {
+    const lastScene = blueprint.scenes.filter((s) => s.actId === lastAct.id).pop()
+    if (lastScene && lastScene.id === state.sceneId && state.turn >= 4) {
+      return pick('good', '走到最后', '你走完了最后一场')
+    }
+  }
+  if (state.turn >= MAX_TURNS) return pick('neutral', '到此为止', '故事该收尾了')
+  return null
+}
+
+/** 给智能体看的状态摘要：只给决策需要的东西，不给整份存档。 */
+export function stateBrief(bible: WorldBible, blueprint: Blueprint, state: GameState) {
+  const here = currentScene(blueprint, state)
+  const loc = location(bible, here.locationId)
+  return {
+    turn: state.turn,
+    act: blueprint.acts.find((a) => a.id === state.actId)?.title ?? state.actId,
+    scene: {
+      id: here.id,
+      title: here.title,
+      summary: here.summary,
+      atmosphere: here.atmosphere,
+      objective: here.objective,
+      location: loc ? `${loc.name}（${loc.atmosphere}）` : here.locationId,
+      exits: here.exits.map((e) => ({ to: e.to, label: e.label })),
+      participants: here.participants,
+    },
+    stats: blueprint.systems.stats.map((d) => ({ key: d.key, label: d.label, value: state.stats[d.key] ?? d.start, max: d.max })),
+    clocks: blueprint.systems.clocks.map((d) => ({ key: d.key, label: d.label, value: state.clocks[d.key] ?? 0, max: d.max })),
+    inventory: state.inventory.map((i) => ({ item: bible.items.find((it) => it.id === i.itemId)?.name ?? i.itemId, qty: i.qty })),
+    relations: state.relations,
+    agenda: state.agenda,
+    foreshadow: state.foreshadow,
+    visited: state.visitedScenes.length,
+  }
+}
+
+/** 参与本回合的 NPC：场景在场者 + 司命点名的人。 */
+export function npcPool(bible: WorldBible, blueprint: Blueprint, state: GameState, activated: string[]): Character[] {
+  const here = currentScene(blueprint, state)
+  const ids = new Set([...here.participants, ...activated])
+  ids.delete(bible.characters.find((c) => c.role === 'player')?.id ?? '')
+  const out: Character[] = []
+  for (const id of ids) {
+    const c = character(bible, id)
+    if (c) out.push(c)
+  }
+  return out.slice(0, 3)
+}
+
+export function npcLineOrFallback(c: Character, reason: string): NpcLine {
+  return { characterId: c.id, name: c.name, line: reason, mood: '冷淡' }
+}

@@ -1,0 +1,9 @@
+﻿node_modules/
+dist/
+data/projects/
+data/keys.json
+data/settings.json
+*.log
+_probe/
+_screens/
+.playwright/

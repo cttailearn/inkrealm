@@ -1,0 +1,159 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { ProjectMeta, ProviderInfo } from '../../shared/types.ts'
+import { del, getJson } from './api.ts'
+import type { SettingsPayload } from './kinds.ts'
+import Library from './Library.tsx'
+import Compile from './Compile.tsx'
+import Game from './Game.tsx'
+import SettingsPanel from './SettingsPanel.tsx'
+
+type View =
+  | { name: 'library' }
+  | { name: 'compile'; project: ProjectMeta }
+  | { name: 'game'; project: ProjectMeta }
+
+export default function App() {
+  const [view, setView] = useState<View>({ name: 'library' })
+  const [projects, setProjects] = useState<ProjectMeta[]>([])
+  const [settings, setSettings] = useState<SettingsPayload | null>(null)
+  const [providers, setProviders] = useState<ProviderInfo[]>([])
+  const [showSettings, setShowSettings] = useState(false)
+  const [booted, setBooted] = useState(false)
+  const [compileStage, setCompileStage] = useState<'running' | 'ready' | 'error'>('running')
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      const res = await getJson<{ projects: ProjectMeta[] }>('/api/projects')
+      setProjects(res.projects)
+    } catch {
+      /* 服务尚未就绪时静默 */
+    }
+  }, [])
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [s, p] = await Promise.all([
+          getJson<SettingsPayload>('/api/settings'),
+          getJson<{ providers: ProviderInfo[] }>('/api/providers'),
+        ])
+        setSettings(s)
+        setProviders(p.providers)
+      } catch {
+        /* 稍后重试由用户操作触发 */
+      }
+      await refreshProjects()
+      setBooted(true)
+    })()
+  }, [refreshProjects])
+
+  const openProject = useCallback((project: ProjectMeta) => {
+    if (project.status === 'ready') {
+      const fresh = project
+      setView({ name: 'game', project: fresh })
+    } else {
+      setCompileStage('running')
+      setView({ name: 'compile', project })
+    }
+  }, [])
+
+  const removeProject = useCallback(
+    async (project: ProjectMeta) => {
+      try {
+        await del(`/api/projects/${project.id}`)
+      } catch {
+        /* 忽略 */
+      }
+      await refreshProjects()
+    },
+    [refreshProjects],
+  )
+
+  const toLibrary = useCallback(() => {
+    setView({ name: 'library' })
+    void refreshProjects()
+  }, [refreshProjects])
+
+  const isGame = view.name === 'game'
+  const providerName =
+    providers.find((p) => p.id === settings?.settings.provider)?.name ?? settings?.settings.provider ?? ''
+  const local = settings?.settings.provider === 'inkrealm-local'
+
+  return (
+    <div className="shell" style={{ height: '100vh' }}>
+      <header className="topbar">
+        <div className="brand" onClick={toLibrary} title="回到书架">
+          <div className="seal">墨</div>
+          <div className="brand-text">
+            <b>墨境</b>
+            <span>InkRealm</span>
+          </div>
+        </div>
+
+        {view.name !== 'library' ? (
+          <div className="faint" style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ opacity: 0.4 }}>/</span>
+            <span style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {view.project.title}
+            </span>
+            <span className="tag">
+              {view.name === 'game'
+                ? '演绎中'
+                : compileStage === 'ready'
+                  ? '已就绪'
+                  : compileStage === 'error'
+                    ? '编译中断'
+                    : '编译中'}
+            </span>
+          </div>
+        ) : null}
+
+        <div className="topbar-spacer" />
+
+        <div className="model-pill" title={local ? '本地引擎：不联网、不需要密钥' : `${providerName} · ${settings?.settings.model ?? ''}`}>
+          <span className={`dot ${local ? 'local' : ''}`} />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {booted
+              ? local
+                ? '本地演绎引擎 · 无需密钥'
+                : `${providerName} · ${settings?.settings.model ?? ''}${settings?.hasKey ? '' : ' · 未配置密钥'}`
+              : '连接中…'}
+          </span>
+        </div>
+
+        <button className="btn ghost small" onClick={() => setShowSettings(true)} disabled={!settings}>
+          模型设置
+        </button>
+      </header>
+
+      <div style={{ flex: 1, minHeight: 0, overflow: isGame ? 'hidden' : 'auto', display: 'flex', flexDirection: 'column' }}>
+        {view.name === 'library' ? (
+          <Library projects={projects} onOpen={openProject} onDelete={removeProject} onRefresh={refreshProjects} />
+        ) : view.name === 'compile' ? (
+          <Compile
+            projectId={view.project.id}
+            title={view.project.title}
+            onPlay={(meta) => {
+              void refreshProjects()
+              setView({ name: 'game', project: meta })
+            }}
+            onBack={toLibrary}
+            onChanged={refreshProjects}
+            onStage={setCompileStage}
+          />
+        ) : (
+          <Game projectId={view.project.id} onBack={toLibrary} />
+        )}
+      </div>
+
+      {showSettings && settings ? (
+        <SettingsPanel
+          payload={settings}
+          providers={providers}
+          onClose={() => setShowSettings(false)}
+          onSaved={setSettings}
+        />
+      ) : null}
+    </div>
+  )
+}

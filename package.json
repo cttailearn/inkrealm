@@ -1,0 +1,32 @@
+{
+  "name": "inkrealm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "墨境 InkRealm — 用多智能体把小说编译成可游玩的文字游戏",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "node --watch --experimental-strip-types server/src/index.ts",
+    "dev:web": "pnpm --filter @inkrealm/web dev",
+    "build": "pnpm --filter @inkrealm/web build",
+    "start": "node --experimental-strip-types server/src/index.ts",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit && tsc -p web/tsconfig.json",
+    "test": "node --experimental-strip-types --test server/test/*.test.ts",
+    "e2e": "node scripts/smoke.mjs",
+    "shots": "node scripts/shots.mjs",
+    "seed": "node scripts/seed-demo.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "playwright": "1.57.0",
+    "typescript": "^5.9.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
