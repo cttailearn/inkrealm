@@ -9,6 +9,18 @@
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%23c2492f'/%3E%3Ctext x='32' y='46' font-size='38' text-anchor='middle' fill='%23fff6ee' font-family='serif'%3E%E5%A2%A8%3C/text%3E%3C/svg%3E"
     />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      // 在样式生效前定好主题，避免刷新时先闪一下白/黑。
+      (function () {
+        try {
+          var mode = localStorage.getItem('inkrealm.theme') || 'system'
+          var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+          document.documentElement.dataset.themeMode = mode
+        } catch (e) {}
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

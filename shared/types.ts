@@ -452,6 +452,19 @@ export interface SessionData {
   updatedAt: string
 }
 
+/** 存档列表里的一条：只放界面上要显示的，不放整份状态。 */
+export interface SaveInfo {
+  id: string
+  createdAt: string
+  updatedAt: string
+  turns: number
+  sceneId: string
+  sceneTitle: string
+  chapter?: string
+  ended: boolean
+  endingTitle?: string
+}
+
 /* ─────────────────────────── 设置 ─────────────────────────── */
 
 export interface ModelChoice {

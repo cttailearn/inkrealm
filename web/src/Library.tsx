@@ -7,6 +7,7 @@ interface Props {
   projects: ProjectMeta[]
   onOpen: (project: ProjectMeta) => void
   onEdit: (project: ProjectMeta) => void
+  onRestart: (project: ProjectMeta) => void
   onDelete: (project: ProjectMeta) => void
   onRefresh: () => void
 }
@@ -28,7 +29,7 @@ function ctaText(p: ProjectMeta): string {
   return '编译这本书'
 }
 
-export default function Library({ projects, onOpen, onEdit, onDelete, onRefresh }: Props) {
+export default function Library({ projects, onOpen, onEdit, onRestart, onDelete, onRefresh }: Props) {
   const [showNew, setShowNew] = useState(false)
   const [title, setTitle] = useState('')
   const [author, setAuthor] = useState('')
@@ -219,6 +220,18 @@ export default function Library({ projects, onOpen, onEdit, onDelete, onRefresh 
                     title="改选项、补分支、让 AI 补几条路"
                   >
                     编辑
+                  </button>
+                ) : null}
+                {p.status === 'ready' && p.hasSave ? (
+                  <button
+                    className="btn small"
+                    title="丢掉这一局，从第一场的原文重新读起（旧存档会留着）"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onRestart(p)
+                    }}
+                  >
+                    重新开始
                   </button>
                 ) : null}
                 <button className="btn small primary">{ctaText(p)}</button>

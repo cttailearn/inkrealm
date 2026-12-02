@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ProjectMeta, ProviderInfo } from '../../shared/types.ts'
-import { del, getJson } from './api.ts'
+import { del, getJson, postJson } from './api.ts'
 import type { SettingsPayload } from './kinds.ts'
 import Library from './Library.tsx'
 import Compile from './Compile.tsx'
 import Game from './Game.tsx'
 import Editor from './Editor.tsx'
 import SettingsPanel from './SettingsPanel.tsx'
+import ThemeSwitch from './ThemeSwitch.tsx'
 
 type View =
   | { name: 'library' }
   | { name: 'compile'; project: ProjectMeta }
-  | { name: 'game'; project: ProjectMeta }
+  | { name: 'game'; project: ProjectMeta; saveId?: string }
   | { name: 'editor'; project: ProjectMeta }
 
 export default function App() {
@@ -76,6 +77,20 @@ export default function App() {
     void refreshProjects()
   }, [refreshProjects])
 
+  /** 重新开始：新开一份存档，然后直接进这一局（旧存档留着）。 */
+  const restartProject = useCallback(
+    async (project: ProjectMeta) => {
+      try {
+        const res = await postJson<{ session: { id: string } }>(`/api/projects/${project.id}/sessions`, {})
+        await refreshProjects()
+        setView({ name: 'game', project, saveId: res.session.id })
+      } catch {
+        setView({ name: 'game', project })
+      }
+    },
+    [refreshProjects],
+  )
+
   const openEditor = useCallback((project: ProjectMeta) => {
     setView({ name: 'editor', project })
   }, [])
@@ -129,6 +144,8 @@ export default function App() {
           </span>
         </div>
 
+        <ThemeSwitch />
+
         <button className="btn ghost small" onClick={() => setShowSettings(true)} disabled={!settings}>
           模型设置
         </button>
@@ -140,6 +157,7 @@ export default function App() {
             projects={projects}
             onOpen={openProject}
             onEdit={openEditor}
+            onRestart={(p) => void restartProject(p)}
             onDelete={removeProject}
             onRefresh={refreshProjects}
           />
@@ -163,7 +181,7 @@ export default function App() {
             onPlay={() => setView({ name: 'game', project: view.project })}
           />
         ) : (
-          <Game projectId={view.project.id} onBack={toLibrary} onEdit={() => openEditor(view.project)} />
+          <Game projectId={view.project.id} onBack={toLibrary} onEdit={() => openEditor(view.project)} saveId={view.saveId} />
         )}
       </div>
 

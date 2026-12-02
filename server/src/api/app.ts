@@ -14,6 +14,7 @@ import type {
   EditResult,
   ProjectMeta,
   ProviderInfo,
+  SaveInfo,
   ScenePatch,
   SessionData,
   Settings,
@@ -29,6 +30,7 @@ import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
 import {
   deleteProject,
+  deleteSession,
   ensureProject,
   listProjects,
   listSessionIds,
@@ -208,6 +210,50 @@ api.get('/projects/:id/sessions', (c) => {
   const latest = ids.slice().sort().pop() ?? null
   const session = latest ? readSession(id, latest) : null
   return c.json({ sessionId: latest, turns: session?.turns.length ?? 0, ended: Boolean(session?.state.endingId) })
+})
+
+/** 存档列表：每个存档一行摘要，界面据此让玩家挑一个继续。 */
+api.get('/projects/:id/saves', (c) => {
+  const id = c.req.param('id')
+  const meta = readMeta(id)
+  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const blueprint = readBlueprint(id)
+  const saves: SaveInfo[] = []
+  for (const sid of listSessionIds(id)) {
+    const s = readSession(id, sid)
+    if (!s) continue
+    const scene = blueprint?.scenes.find((x) => x.id === s.state.sceneId)
+    const ref = scene?.sourceRef
+    const chapter = ref
+      ? `第 ${ref.chapter}${ref.chapterTo && ref.chapterTo > ref.chapter ? `–${ref.chapterTo}` : ''} 章${ref.title ? ` · ${ref.title}` : ''}`
+      : undefined
+    const ending = s.state.endingId ? blueprint?.endings.find((e) => e.id === s.state.endingId) : undefined
+    saves.push({
+      id: s.id,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      turns: s.turns.length,
+      sceneId: s.state.sceneId,
+      sceneTitle: scene?.title ?? '',
+      ...(chapter ? { chapter } : {}),
+      ended: Boolean(s.state.endingId),
+      ...(ending ? { endingTitle: ending.title } : {}),
+    })
+  }
+  saves.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  return c.json({ saves })
+})
+
+api.delete('/projects/:id/saves/:sid', (c) => {
+  const id = c.req.param('id')
+  const meta = readMeta(id)
+  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const sid = c.req.param('sid')
+  const ok = deleteSession(id, sid)
+  if (!ok) return c.json({ error: '没有这个存档' }, 404)
+  const left = listSessionIds(id)
+  writeMeta({ ...meta, hasSave: left.length > 0, updatedAt: nowIso() })
+  return c.json({ ok: true, left: left.length })
 })
 
 api.post('/projects/:id/sessions', (c) => {

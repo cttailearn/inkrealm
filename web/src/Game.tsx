@@ -15,19 +15,22 @@ import type {
   GameState,
   NpcLine,
   ProjectMeta,
+  SaveInfo,
   SessionData,
   TurnRecord,
   TurnResponse,
   WorldBible,
 } from '../../shared/types.ts'
 import { BRANCH_KIND_LABELS, DEFAULT_CLOCKS, DEFAULT_STATS, ENDING_LABELS, ITEM_KIND_LABELS, ROLE_LABELS } from '../../shared/types.ts'
-import { getJson, postJson } from './api.ts'
+import { del, getJson, postJson } from './api.ts'
 import { Avatar, Meter, Modal, Spinner } from './ui.tsx'
 
 interface Props {
   projectId: string
   onBack: () => void
   onEdit?: () => void
+  /** 指定要续玩的存档；不传则续最近一份 */
+  saveId?: string
 }
 
 interface Opening {
@@ -50,6 +53,20 @@ function hour(iso?: string): string {
   if (!iso) return ''
   const d = new Date(iso)
   return Number.isNaN(d.getTime()) ? '' : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** 存档列表里那句「什么时候存的」。 */
+function whenText(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const diff = Date.now() - d.getTime()
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.max(1, Math.round(diff / 60_000))} 分钟前`
+  const sameDay = new Date().toDateString() === d.toDateString()
+  const hh = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  if (sameDay) return `今天 ${hh}`
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${hh}`
 }
 
 /** 「我在第几章」：编译期装订时按真实切片记下的原文出处。 */
@@ -196,7 +213,7 @@ function EndingCard({ ending }: { ending: Ending }) {
   )
 }
 
-export default function Game({ projectId, onBack, onEdit }: Props) {
+export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null)
   const [bible, setBible] = useState<WorldBible | null>(null)
   const [blueprint, setBlueprint] = useState<Blueprint | null>(null)
@@ -207,6 +224,8 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [pendingPick, setPendingPick] = useState('')
+  const [saves, setSaves] = useState<SaveInfo[]>([])
+  const [restartOpen, setRestartOpen] = useState(false)
   /** 横向翻到第几屏（0 基）。最后一屏是「做决定」的那一屏。 */
   const [pageIdx, setPageIdx] = useState(0)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -219,6 +238,66 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
   }, [session?.turns.length, opening?.sceneId])
   const readerRef = useRef<HTMLDivElement | null>(null)
 
+  const refreshSaves = useCallback(async () => {
+    try {
+      const res = await getJson<{ saves: SaveInfo[] }>(`/api/projects/${projectId}/saves`)
+      setSaves(res.saves)
+    } catch {
+      /* 存档列表拿不到不影响玩 */
+    }
+  }, [projectId])
+
+  /** 把一份存档铺到界面上：段落、台词、当前选项、结局。 */
+  const applySession = useCallback((data: Blueprint, saved: SessionData) => {
+    setSession(saved)
+    const last = saved.turns[saved.turns.length - 1]
+    const found = saved.state.endingId ? data.endings.find((e) => e.id === saved.state.endingId) : undefined
+    setEnding(found ?? null)
+    const scene = data.scenes.find((s) => s.id === saved.state.sceneId)
+    setOpening({
+      title: scene?.title ?? '',
+      situation: '',
+      hook: '',
+      sceneId: saved.state.sceneId,
+      locationId: saved.state.locationId,
+      actId: saved.state.actId,
+      passage: scene?.passage ?? [],
+      lines: scene?.lines ?? [],
+      script: scene?.script ?? [],
+      choices: last?.choices ?? [],
+    })
+  }, [])
+
+  const loadSave = useCallback(
+    async (id: string) => {
+      setError('')
+      setLoading(true)
+      try {
+        const bp = blueprint ?? (await getJson<{ blueprint: Blueprint }>(`/api/projects/${projectId}`)).blueprint
+        const res = await getJson<{ session: SessionData }>(`/api/projects/${projectId}/sessions/${id}`)
+        applySession(bp, res.session)
+        setPageIdx(0)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setLoading(false)
+      }
+    },
+    [applySession, blueprint, projectId],
+  )
+
+  const removeSave = useCallback(
+    async (id: string) => {
+      try {
+        await del(`/api/projects/${projectId}/saves/${id}`)
+      } catch {
+        /* 删不掉就下次再说 */
+      }
+      await refreshSaves()
+    },
+    [projectId, refreshSaves],
+  )
+
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
@@ -228,37 +307,21 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
       setBible(data.bible)
       setBlueprint(data.blueprint)
       const saved = await getJson<{ sessionId: string | null; turns: number; ended: boolean }>(`/api/projects/${projectId}/sessions`)
-      if (saved.sessionId) {
-        const old = await getJson<{ session: SessionData }>(`/api/projects/${projectId}/sessions/${saved.sessionId}`)
-        setSession(old.session)
-        const last = old.session.turns[old.session.turns.length - 1]
-        if (last && old.session.state.endingId) {
-          const found = data.blueprint.endings.find((e) => e.id === old.session.state.endingId)
-          setEnding(found ?? null)
-        }
-        const scene = data.blueprint.scenes.find((s) => s.id === old.session.state.sceneId)
-        setOpening({
-          title: scene?.title ?? '',
-          situation: '',
-          hook: '',
-          sceneId: old.session.state.sceneId,
-          locationId: old.session.state.locationId,
-          actId: old.session.state.actId,
-          passage: scene?.passage ?? [],
-          lines: scene?.lines ?? [],
-          script: scene?.script ?? [],
-          choices: last?.choices ?? [],
-        })
+      const target = saveId ?? saved.sessionId
+      if (target) {
+        const old = await getJson<{ session: SessionData }>(`/api/projects/${projectId}/sessions/${target}`)
+        applySession(data.blueprint, old.session)
       } else {
         await startNew()
       }
+      await refreshSaves()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
+  }, [projectId, saveId])
 
   const startNew = useCallback(async () => {
     setError('')
@@ -267,10 +330,19 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
       const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`, {})
       setSession(res.session)
       setOpening(res.opening)
+      setPageIdx(0)
+      await refreshSaves()
+      return res.session.id
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+      return null
     }
-  }, [projectId])
+  }, [projectId, refreshSaves])
+
+  const restart = useCallback(async () => {
+    setRestartOpen(false)
+    await startNew()
+  }, [startNew])
 
   useEffect(() => {
     void load()
@@ -294,6 +366,7 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
           setEnding(res.ending)
           setSession((prev) => (prev ? { ...prev, state: { ...prev.state, endingId: res.ending!.id } } : prev))
         }
+        await refreshSaves()
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -301,7 +374,7 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
         setPendingPick('')
       }
     },
-    [projectId, session],
+    [projectId, refreshSaves, session],
   )
 
   const latest = session?.turns[session.turns.length - 1]
@@ -743,6 +816,30 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
           </div>
         </main>
 
+        {restartOpen ? (
+          <Modal
+            title="重新开始？"
+            hint="现在这一份会留在存档里，随时能读回来。"
+            onClose={() => setRestartOpen(false)}
+            footer={
+              <>
+                <button type="button" className="btn ghost" onClick={() => setRestartOpen(false)}>
+                  再想想
+                </button>
+                <button type="button" className="btn primary" onClick={() => void restart()}>
+                  重新开始
+                </button>
+              </>
+            }
+          >
+            <div className="muted" style={{ lineHeight: 1.9 }}>
+              当前走到第 <b>{session?.turns.length ?? 0}</b> 回合 · {scene?.title ?? '开局'}
+              <br />
+              新开的一局会从第一场的原文重新读起，之前的存档不会丢。
+            </div>
+          </Modal>
+        ) : null}
+
         {historyOpen ? (
           <Modal
             title="这一局走过的路"
@@ -867,8 +964,8 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
                 </div>
               ) : null}
               <div className="row2" style={{ marginTop: 10 }}>
-                <button type="button" className="btn ghost small" onClick={() => void startNew()}>
-                  重开一局
+                <button type="button" className="btn ghost small" onClick={() => setRestartOpen(true)}>
+                  重新开始
                 </button>
                 <button type="button" className="btn ghost small" onClick={onBack}>
                   回到书架
@@ -879,6 +976,50 @@ export default function Game({ projectId, onBack, onEdit }: Props) {
                   编辑这一本的选项
                 </button>
               ) : null}
+
+              <div className="autosave" style={{ marginTop: 12 }}>
+                <i />
+                {busy ? '这一回合走完会自动保存' : '每走完一回合，进度已自动保存'}
+              </div>
+
+              <div className="editor-section-head" style={{ marginTop: 14 }}>
+                <span>存档</span>
+                <span className="muted small">{saves.length}</span>
+              </div>
+              <div className="save-list">
+                {saves.length ? (
+                  saves.map((s) => (
+                    <div className="save-row" key={s.id}>
+                      <div className="save-meta">
+                        <div className="save-when">
+                          {s.ended ? `已结束 · ${s.endingTitle ?? s.sceneTitle}` : s.sceneTitle || '开局'}
+                          {s.id === session?.id ? <span className="tag">当前</span> : null}
+                        </div>
+                        <div className="save-sub">
+                          {whenText(s.updatedAt)} · {s.turns} 回合{s.chapter ? ` · ${s.chapter}` : ''}
+                        </div>
+                      </div>
+                      {s.id === session?.id ? null : (
+                        <button type="button" className="btn ghost small" onClick={() => void loadSave(s.id)}>
+                          读档
+                        </button>
+                      )}
+                      {saves.length > 1 ? (
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          title="删掉这个存档"
+                          onClick={() => void removeSave(s.id)}
+                        >
+                          ×
+                        </button>
+                      ) : null}
+                    </div>
+                  ))
+                ) : (
+                  <div className="muted small">还没有存档。走一回合就会自动存下。</div>
+                )}
+              </div>
             </section>
           </div>
         </aside>

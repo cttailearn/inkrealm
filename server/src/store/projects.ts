@@ -118,6 +118,13 @@ export function latestSessionId(projectId: string): string | null {
   return ids.slice().sort().pop() ?? null
 }
 
+export function deleteSession(projectId: string, sessionId: string): boolean {
+  const file = sessionPath(projectId, sessionId)
+  if (!exists(file)) return false
+  removeDir(file)
+  return true
+}
+
 export function deleteProject(id: string): void {
   removeDir(projectDir(id))
 }
