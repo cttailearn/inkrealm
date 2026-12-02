@@ -26,7 +26,7 @@ await shot('library')
 
 const cta = card.getByRole('button', { name: /继续游玩|开始游玩|查看进度/ }).first()
 if (await cta.count()) await cta.click()
-await page.locator('.reader-page').first().waitFor({ timeout: 30000 })
+await page.locator('.reader-flow').first().waitFor({ timeout: 30000 })
 await shot('opening-page1')
 
 // 往右翻两屏：长书一场近百段原文，一屏约 600 字
@@ -44,11 +44,11 @@ for (let i = 0; i < 40; i++) {
   await next.click()
   await page.waitForTimeout(220)
 }
-await page.locator('.choice-page .choice-row').first().waitFor({ timeout: 15000 })
+await page.locator('.choice-col .choice-row').first().waitFor({ timeout: 15000 })
 await shot('choices')
 
 const before = (await page.locator('.turn-head').first().textContent()) ?? ''
-await page.locator('.choice-page .choice-row').first().click()
+await page.locator('.choice-col .choice-row').first().click()
 await page.waitForFunction(
   (was) => {
     const el = document.querySelector('.turn-head')
