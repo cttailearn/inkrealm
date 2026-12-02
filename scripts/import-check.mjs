@@ -2,15 +2,15 @@
  * 大文件导入压测：用真实的长篇 txt 走一遍「读文件 → 数字数 → 上传 → 落盘」，
  * 看每一步花多少毫秒、页面会不会卡住。
  *
- *   node scripts/import-check.mjs [小说路径] [切多少章]
+ *   NOVEL=<小说路径> node scripts/import-check.mjs [小说路径] [切多少章]
  *
- * 默认用 200 万字左右的切片，正好是「粘一篇长书会卡一下」那个量级。
+ * 不传路径时用 server/assets/demo-novel.md 反复拼出百万字级的长文，
+ * 这样任何机器上都能直接跑，不依赖某个人硬盘里的私藏 txt。
  */
 import { readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { chromium } from 'playwright'
 
-const NOVEL = process.argv[2] ?? 'C:\\Users\\cttai\\Documents\\测试-1.txt'
 const CHAPTERS = Number(process.argv[3] ?? 400)
 const BASE = process.env.BASE ?? 'http://127.0.0.1:5188'
 const CHROME =
@@ -22,9 +22,17 @@ const info = (msg) => console.log(`   ${msg}`)
 const ms = (n) => `${Math.round(n)}ms`
 const mb = (n) => `${(n / 1024 / 1024).toFixed(2)} MB`
 
-if (!existsSync(NOVEL)) {
-  console.error(`找不到小说：${NOVEL}`)
-  process.exit(2)
+/** 找不到用户给的长篇时，用演示小说拼出一份同量级的长文，让脚本在哪都能跑。 */
+async function synthNovel() {
+  const demo = await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8')
+  const body = demo.replace(/^\s*#.*$/gm, '').trim()
+  const parts = []
+  let n = 0
+  while (parts.join('\n').length < 2_000_000) {
+    n += 1
+    parts.push(`第${n}章 第${n}回\n\n${body}`)
+  }
+  return parts.join('\n\n')
 }
 
 /** 按「第 N 章」切出前 N 章 */
@@ -44,11 +52,16 @@ function cutChapters(raw, want) {
   return out.join('\n').trim()
 }
 
-const whole = await readFile(NOVEL, 'utf8')
+const asked = process.argv[2] ?? process.env.NOVEL ?? ''
+const whole = asked ? (existsSync(asked) ? await readFile(asked, 'utf8') : null) : await synthNovel()
+if (!whole) {
+  console.error(`找不到小说：${asked}\n可以传一个 txt 路径，或者不传参数让我用演示小说拼一份长文。`)
+  process.exit(2)
+}
 const text = cutChapters(whole, CHAPTERS)
 const bytes = Buffer.byteLength(text, 'utf8')
 const cjkOnly = (text.match(/[\u4e00-\u9fa5]/g) ?? []).length
-info(`原文：${NOVEL}`)
+info(`原文：${asked || '（演示小说拼接）'}`)
 info(`切片：前 ${CHAPTERS} 章 · ${mb(bytes)} · ${text.length.toLocaleString()} 字符 · ${cjkOnly.toLocaleString()} 汉字`)
 
 // ── 1. 后端直收原文（原始 body，不转义） ──────────────────────────────

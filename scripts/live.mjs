@@ -10,17 +10,17 @@
 import { readFile } from 'node:fs/promises'
 
 const BASE_URL = process.env['INKREAL_BASE'] ?? 'http://127.0.0.1:5188'
-const MODEL_BASE = process.env['MODEL_BASE'] ?? 'https://llmapi.cttai.art/v1'
-// 密钥只从环境变量来：别把任何人的 key 写进仓库
+// 端点与密钥都只从环境变量来：别把任何人的地址和 key 写进仓库
+const MODEL_BASE = process.env['MODEL_BASE'] ?? ''
 const MODEL_KEY = process.env['MODEL_KEY'] ?? ''
-const MODEL_ID = process.env['MODEL_ID'] ?? 'deepseek-v4.1-flash-1017'
+const MODEL_ID = process.env['MODEL_ID'] ?? ''
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`)
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback
 }
 
-const NOVEL = arg('novel', 'C:\\Users\\cttai\\Documents\\测试-1.txt')
+const NOVEL = arg('novel', process.env.NOVEL ?? '')
 const WANT = Number(arg('chapters', '3'))
 const TITLE = arg('title', '九千万亿舔狗金')
 const ADAPT = arg('adapt', '')
@@ -28,15 +28,15 @@ const ADAPT = arg('adapt', '')
 const cjk = (s) => s.replace(/[^\u4e00-\u9fa5]/g, '')
 const clock = () => new Date().toISOString().slice(11, 19)
 
-if (!MODEL_KEY) {
+if (!MODEL_KEY || !MODEL_ID) {
   console.error(
     [
-      '这条链路要接真实模型：请先给一个可用的密钥。',
+      '这条链路要接真实模型：请先给一个可用的密钥与模型名。',
       '',
       '  MODEL_KEY=sk-...  MODEL_BASE=https://your-endpoint/v1  MODEL_ID=your-model \\',
       '    node scripts/live.mjs --chapters 100 --novel "C:/path/to/novel.txt"',
       '',
-      '（密钥只放在环境变量里，不会被写进仓库或 data/settings.json 之外的任何地方。）',
+      '（地址与密钥只放在环境变量里，不会被写进仓库。MODEL_BASE 留空时用供应商默认地址。）',
     ].join('\n'),
   )
   process.exit(2)
@@ -101,6 +101,10 @@ function chaptersOf(text, want) {
 }
 
 const main = async () => {
+  if (!NOVEL) {
+    console.error('请用 --novel <路径> 或环境变量 NOVEL 指定要编译的小说。')
+    process.exit(2)
+  }
   const raw = await readFile(NOVEL, 'utf8')
   const { text, count } = chaptersOf(raw, WANT)
   console.log(`${clock()} 原文 ${NOVEL}`)
@@ -111,7 +115,7 @@ const main = async () => {
     body: JSON.stringify({
       provider: 'openai-compatible',
       model: MODEL_ID,
-      baseUrl: MODEL_BASE,
+      ...(MODEL_BASE ? { baseUrl: MODEL_BASE } : {}),
       apiKey: MODEL_KEY,
       temperature: 0.85,
     }),

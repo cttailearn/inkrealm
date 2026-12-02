@@ -34,8 +34,21 @@ for (const p of (await fetch(`${base}/api/projects`).then((r) => r.json())).proj
   if (p.title === TITLE) await fetch(`${base}/api/projects/${p.id}`, { method: 'DELETE' })
 }
 
-const novelPath = process.argv[3] ?? 'C:\\Users\\cttai\\Documents\\测试-1.txt'
-const raw = await readFile(novelPath, 'utf8')
+const novelPath = process.argv[3] ?? process.env.NOVEL ?? ''
+const raw = novelPath
+  ? await readFile(novelPath, 'utf8')
+  : /* 没有长篇素材时，用演示小说拼出够多章，保证选章页有东西可列 */
+    await (async () => {
+      const demo = await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8')
+      const body = demo.replace(/^\s*#.*$/gm, '').trim()
+      const parts = []
+      let n = 0
+      while (parts.join('\n').length < 260_000) {
+        n += 1
+        parts.push(`第${n}章 第${n}回\n\n${body}`)
+      }
+      return parts.join('\n\n')
+    })()
 const heads = [...raw.matchAll(/^[ \t　]*(第\s*[0-9一二三四五六七八九十百千零两]{1,6}\s*[章回节]\S*.*)$/gm)]
 const cut = heads[Math.min(heads.length, 60) - 1]
 const text = cut ? raw.slice(0, cut.index) : raw.slice(0, 300_000)

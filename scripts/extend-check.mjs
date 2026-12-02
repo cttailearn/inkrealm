@@ -78,18 +78,27 @@ const restore = async () => {
 }
 
 try {
-  /* 演示小说只有 5 章，续编无从谈起——默认拿真实长篇的前若干章来跑 */
-  const novelPath = process.argv[5] ?? 'C:\\Users\\cttai\\Documents\\测试-1.txt'
+  /* 续编要够长才看得出手感：优先用 NOVEL 里指定的长篇，没有就用演示小说拼一份 */
+  const novelPath = process.argv[5] ?? process.env.NOVEL ?? ''
   let novel
   try {
+    if (!novelPath) throw new Error('no path')
     const raw = await readFile(novelPath, 'utf8')
     const heads = [...raw.matchAll(/^[ \t　]*(第\s*[0-9一二三四五六七八九十百千零两]{1,6}\s*[章回节]\S*.*)$/gm)]
     const cut = heads[Math.min(heads.length, SECOND + 4) - 1]
     novel = cut ? raw.slice(0, cut.index) : raw.slice(0, 400_000)
     log(`素材：${novelPath} 前 ${Math.min(heads.length, SECOND + 4)} 章 · ${novel.length} 字符`)
   } catch {
-    novel = await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8')
-    log('素材：演示小说（真实长篇读不到）')
+    const demo = await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8')
+    const body = demo.replace(/^\s*#.*$/gm, '').trim()
+    const parts = []
+    let n = 0
+    while (parts.join('\n').length < 60_000) {
+      n += 1
+      parts.push(`第${n}章 第${n}回\n\n${body}`)
+    }
+    novel = parts.join('\n\n')
+    log(`素材：演示小说拼接 ${n} 章 · ${novel.length} 字符（真实长篇读不到）`)
   }
 
   const { project } = await json('/api/projects', {

@@ -7,13 +7,26 @@ import { mkdirSync } from 'node:fs'
 import { chromium } from 'playwright'
 
 const BASE = 'http://127.0.0.1:5188'
-const OUT = 'D:\\AI\\game-novel\\_screens'
-const NOVEL = 'C:\\Users\\cttai\\Documents\\测试-1.txt'
+const OUT = '_screens'
+const NOVEL = process.argv[2] ?? process.env.NOVEL ?? ''
 const CHROME = `${process.env.LOCALAPPDATA}\\ms-playwright\\chromium-1234\\chrome-win64\\chrome.exe`
 
 mkdirSync(OUT, { recursive: true })
 
-const raw = await readFile(NOVEL, 'utf8')
+const raw = NOVEL
+  ? await readFile(NOVEL, 'utf8')
+  : /* 没有长篇时用演示小说拼一份，够拍「大文件暂存卡」就行 */
+    await (async () => {
+      const demo = await readFile(new URL('../server/assets/demo-novel.md', import.meta.url), 'utf8')
+      const body = demo.replace(/^\s*#.*$/gm, '').trim()
+      const parts = []
+      let i = 0
+      while (parts.join('\n').length < 900_000) {
+        i += 1
+        parts.push(`第${i}章 第${i}回\n\n${body}`)
+      }
+      return parts.join('\n\n')
+    })()
 const head = /^\s*第\s*[0-9一二三四五六七八九十百千零两]{1,6}\s*[章回节]/
 const lines = raw.replace(/\r\n/g, '\n').split('\n')
 const cut = []
