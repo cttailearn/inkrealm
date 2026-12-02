@@ -5,7 +5,7 @@
  * 然后把这一场的原文段落原样翻出来。所以每一屏正文都是小说里真实存在的句子。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   Beat,
   Blueprint,
@@ -106,7 +106,13 @@ function CheckBlock({ check }: { check: CheckOutcome }) {
  * 标着「补写」的那几句是编译期分镜师补的过渡——它不属于原文，所以明确标出来，
  * 鼠标移上去能看到为什么要补。
  */
-function Script({ beats }: { beats: Beat[] }) {
+/**
+ * 正文。
+ *
+ * memo 很关键：翻页时 pageIdx 一变，Game 整个重渲染，但正文这一屏的 children
+ * 一字节都没变。不 memo 的话每次翻页都要重建几百个 <p>，一帧就掉到 34ms。
+ */
+const Script = memo(function Script({ beats }: { beats: Beat[] }) {
   if (!beats.length) return <p className="narration muted">（这一场没有分到原文）</p>
   return (
     <div className="passage script">
@@ -130,7 +136,7 @@ function Script({ beats }: { beats: Beat[] }) {
       )}
     </div>
   )
-}
+})
 
 /** 老存档没有分镜：把段落当成旁白显示，照样能读。 */
 function beatsOf(rec: { beats?: Beat[]; passage: string[] }): Beat[] {
@@ -486,45 +492,158 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   const onChoicePage = pageIdx >= pageCount - 1
   const curLines = latest ? latest.npcs : opening?.lines ?? []
 
-  /** 翻到第 idx 屏：滚到那一页，并且把「现在读到哪」记下来。 */
+  /** 翻到第 idx 屏：滚到那一页，并且把「现在读到哪」记下来。
+   *
+   *  不用原生 `behavior:'smooth'`——它的时长由浏览器决定（Chrome 大约 400ms，还会被
+   *  连续调用打断成一段段短动画，看起来一顿一顿的）。这里自己用 rAF 走一段固定 260ms
+   *  的 easeOutCubic：时长可预期、连点也顺，而且下一屏翻到哪儿完全可控。 */
+  const animRef = useRef<{ raf: number } | null>(null)
+  /** 攒着还没凑够一屏的滚动零头 */
+  const wheelAccRef = useRef(0)
+  /** 已经凑够、还欠着的整屏数（正数往下，负数往上） */
+  const owedRef = useRef(0)
+
+  const animateTo = useCallback((left: number, done?: () => void) => {
+    const el = readerRef.current
+    if (!el) return
+    if (animRef.current) cancelAnimationFrame(animRef.current.raf)
+    const from = el.scrollLeft
+    const delta = left - from
+    if (Math.abs(delta) < 1) {
+      done?.()
+      return
+    }
+    const dur = 260
+    const t0 = performance.now()
+    const step = (now: number) => {
+      const p = Math.min(1, (now - t0) / dur)
+      const eased = 1 - Math.pow(1 - p, 3)
+      el.scrollLeft = from + delta * eased
+      if (p < 1) {
+        animRef.current = { raf: requestAnimationFrame(step) }
+      } else {
+        animRef.current = null
+        done?.()
+      }
+    }
+    animRef.current = { raf: requestAnimationFrame(step) }
+  }, [])
+
   const goPage = useCallback(
     (next: number) => {
       const el = readerRef.current
       const idx = Math.max(0, Math.min(pageCount - 1, next))
       setPageIdx(idx)
       if (!el || !el.clientWidth) return
-      el.scrollTo({ left: idx * el.clientWidth, behavior: 'smooth' })
+      animateTo(idx * el.clientWidth, () => {
+        /* 快速连拨时，翻页动画期间照常记账（owedRef），动画收尾在这里把账还上。
+           一次只还一屏，剩下的留给下一次收尾——所以甩得再狠也是连续翻、不会瞬移。 */
+        const debt = owedRef.current
+        if (!debt) return
+        const dir = debt > 0 ? 1 : -1
+        owedRef.current = debt - dir
+        const node = readerRef.current
+        if (!node || !node.clientWidth) return
+        const base = Math.round(node.scrollLeft / node.clientWidth)
+        const target = Math.max(0, Math.min(pageCount - 1, base + dir))
+        if (target !== base) goPage(target)
+      })
     },
-    [pageCount],
+    [animateTo, pageCount],
   )
 
-  /* 手指/触控板滑到哪儿，页码就跟到哪儿。 */
+  /* 手指/触控板滑到哪儿，页码就跟到哪儿。
+     两个节流：
+     1. rAF —— scroll 一秒能来上百次；
+     2. 翻页动画期间完全不写状态 —— goPage 已经把目标页写好了，动画途中 scrollLeft
+        会经过中间几屏，如果照实往回写，pageIdx 就会 0→1→0 地抖，每抖一次整块界面重渲染
+        一次，正好把动画本身挤掉帧。
+
+     另外，触控板横滑与手指拖动走的是浏览器原生滚动，落点同样是「随便哪儿」。
+     拦不到那些手势（passive/惯性滚动），所以换个思路：等它停下来，再对齐到最近的页。 */
+  const scrollTick = useRef(0)
+  const settleTimer = useRef(0)
   const onReaderScroll = useCallback(() => {
-    const el = readerRef.current
-    if (!el || !el.clientWidth) return
-    const idx = Math.round(el.scrollLeft / el.clientWidth)
-    setPageIdx((prev) => (prev === idx ? prev : idx))
-  }, [])
+    if (animRef.current) return
+    if (scrollTick.current) return
+    scrollTick.current = requestAnimationFrame(() => {
+      scrollTick.current = 0
+      const el = readerRef.current
+      if (!el || !el.clientWidth) return
+      const idx = Math.round(el.scrollLeft / el.clientWidth)
+      setPageIdx((prev) => (prev === idx ? prev : idx))
+
+      /* 停手 140ms 后对齐：偏得少于 4px 就认为已经齐了，不做无谓的动画。 */
+      window.clearTimeout(settleTimer.current)
+      settleTimer.current = window.setTimeout(() => {
+        const node = readerRef.current
+        if (!node || animRef.current) return
+        const w = node.clientWidth
+        if (!w) return
+        const nearest = Math.round(node.scrollLeft / w) * w
+        if (Math.abs(node.scrollLeft - nearest) < 4) return
+        animateTo(nearest)
+      }, 140)
+    })
+  }, [animateTo])
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(settleTimer.current)
+      if (scrollTick.current) cancelAnimationFrame(scrollTick.current)
+    },
+    [],
+  )
 
   /* 换了一回合就回到第一屏——新的一屏从这一场的开头读起。 */
   useEffect(() => {
+    if (animRef.current) {
+      cancelAnimationFrame(animRef.current.raf)
+      animRef.current = null
+    }
     setPageIdx(0)
     readerRef.current?.scrollTo({ left: 0 })
   }, [session?.turns.length, opening?.sceneId, projectId])
 
-  /* 鼠标滚轮也当成左右滑动：竖着滚滚轮翻页，比拖滚动条自然。 */
+  /* 鼠标滚轮也是翻页器：每拨一次翻一整屏，而不是把正文推 120px 就停。
+     之前是 `scrollLeft += deltaY`，手一松就停在两屏中间，句子被页边界切断——
+     所以上一版读起来「卡」，其实是落点永远不齐。
+
+     做法是把滚轮当成「攒路费」：累计的滚动量折算成「欠了几个整屏」（owed），
+     欠一屏就翻一屏。这样鼠标一格正好走一屏、触控板慢慢推也能走，而总位移
+     与手实际滚过的距离成比例——不会出现「轻轻一划冲出八屏」的失控感。
+     翻页动画期间照常记账，动画收尾时把欠的账还上（一次最多两屏）。 */
   useEffect(() => {
     const el = readerRef.current
     if (!el) return
+    const MAX_OWED = 2
+
     const onWheel = (e: WheelEvent) => {
       if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
       if (el.scrollWidth <= el.clientWidth + 4) return
       e.preventDefault()
-      el.scrollLeft += e.deltaY
+
+      /* 一格鼠标滚轮约 100–120px。把 step 固定成 110，滚一格刚好翻一屏，
+         触控板滚多少就翻多少（成比例），不会因为窗口宽窄忽快忽慢。 */
+      const step = 110
+      wheelAccRef.current += e.deltaY
+      while (Math.abs(wheelAccRef.current) >= step) {
+        const dir = wheelAccRef.current > 0 ? 1 : -1
+        owedRef.current = Math.max(-MAX_OWED, Math.min(MAX_OWED, owedRef.current + dir))
+        wheelAccRef.current -= dir * step
+      }
+      if (!owedRef.current) return
+      if (animRef.current) return
+
+      const dir = owedRef.current > 0 ? 1 : -1
+      owedRef.current -= dir
+      const base = Math.round(el.scrollLeft / el.clientWidth)
+      const target = Math.max(0, Math.min(pageCount - 1, base + dir))
+      if (target !== base) goPage(target)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [loading, pageCount])
+  }, [goPage, loading, pageCount])
 
   /* ←/→ 翻屏，空格/回车翻到下一屏，数字键只在「选项」那一屏生效 */
   useEffect(() => {

@@ -23,7 +23,8 @@
     "check:import": "node scripts/import-check.mjs",
     "check:storage": "node scripts/storage-check.mjs",
     "check:extend": "node scripts/extend-check.mjs",
-    "check:shelf": "node scripts/shelf-check.mjs"
+    "check:shelf": "node scripts/shelf-check.mjs",
+    "check:wheel": "node scripts/wheel-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
