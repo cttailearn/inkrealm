@@ -162,7 +162,7 @@ export default function Library({ projects, onOpen, onEdit, onExtend, onRestart,
 
   return (
     <div className="page">
-      <section className="hero">
+      <section className={`hero${projects.length > 0 ? ' compact' : ''}`}>
         <div className="hero-eyebrow">Novel → Playable World</div>
         <h1>把一本书，变成能走进去的世界</h1>
         <p>
@@ -170,7 +170,7 @@ export default function Library({ projects, onOpen, onEdit, onExtend, onRestart,
           编译只做一次，做完就落盘——之后你玩的每一屏正文，都是小说里真实存在的句子，只是被切成了可以选择的段落。
           游玩时不再有任何模型参与，所以它永远离线、立刻响应，也不会把原著写跑偏。
         </p>
-        <p className="faint" style={{ fontSize: 13 }}>
+        <p className="faint hero-note" style={{ fontSize: 13 }}>
           10 位编译智能体 · 编译一次即可永久游玩 · 游玩期零模型调用 · 正文即原文
         </p>
 
@@ -192,7 +192,7 @@ export default function Library({ projects, onOpen, onEdit, onExtend, onRestart,
           ))}
         </div>
 
-        <div style={{ display: 'flex', gap: 10, marginTop: 28, flexWrap: 'wrap' }}>
+        <div className="hero-actions">
           <button className="btn primary" onClick={() => setShowNew(true)}>
             新建一部作品
           </button>
@@ -261,58 +261,62 @@ export default function Library({ projects, onOpen, onEdit, onExtend, onRestart,
                 )}
               </div>
 
-              <div className="row-actions">
-                <span className={`status-dot ${p.status}`} />
-                <span className="faint" style={{ fontSize: 11.5 }}>
-                  {statusText(p)}
-                </span>
-                <span style={{ flex: 1 }} />
-                <button
-                  className="btn small"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    if (window.confirm(`确定把《${p.title}》连同存档一起删除？`)) onDelete(p)
-                  }}
-                >
-                  删除
-                </button>
-                {p.status === 'ready' ? (
+              <div className="card-foot">
+                <div className="foot-status">
+                  <span className={`status-dot ${p.status}`} />
+                  <span className="foot-status-text" title={statusText(p)}>
+                    {statusText(p)}
+                  </span>
+                </div>
+                <div className="foot-actions">
+                  {p.status === 'ready' ? (
+                    <button
+                      className="btn small"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onEdit(p)
+                      }}
+                      title="改选项、补分支、让 AI 补几条路"
+                    >
+                      编辑
+                    </button>
+                  ) : null}
+                  {p.status === 'ready' && restChapters(p) > 0 ? (
+                    <button
+                      className="btn small"
+                      title="把还没编的章节接到这本书后面，已读过的正文不会变"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onExtend(p)
+                      }}
+                    >
+                      续编
+                    </button>
+                  ) : null}
+                  {p.status === 'ready' && p.hasSave ? (
+                    <button
+                      className="btn small"
+                      title="丢掉这一局，从第一场的原文重新读起（旧存档会留着）"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onRestart(p)
+                      }}
+                    >
+                      重新开始
+                    </button>
+                  ) : null}
                   <button
-                    className="btn small"
+                    className="btn small ghost foot-del"
+                    title="连存档一起删除"
                     onClick={(e) => {
                       e.stopPropagation()
-                      onEdit(p)
-                    }}
-                    title="改选项、补分支、让 AI 补几条路"
-                  >
-                    编辑
-                  </button>
-                ) : null}
-                {p.status === 'ready' && restChapters(p) > 0 ? (
-                  <button
-                    className="btn small"
-                    title="把还没编的章节接到这本书后面，已读过的正文不会变"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onExtend(p)
+                      if (window.confirm(`确定把《${p.title}》连同存档一起删除？`)) onDelete(p)
                     }}
                   >
-                    续编
+                    删除
                   </button>
-                ) : null}
-                {p.status === 'ready' && p.hasSave ? (
-                  <button
-                    className="btn small"
-                    title="丢掉这一局，从第一场的原文重新读起（旧存档会留着）"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onRestart(p)
-                    }}
-                  >
-                    重新开始
-                  </button>
-                ) : null}
-                <button className="btn small primary">{ctaText(p)}</button>
+                  <button className="btn small primary foot-cta">{ctaText(p)}</button>
+                </div>
               </div>
             </div>
           ))}

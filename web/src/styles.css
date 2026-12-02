@@ -239,6 +239,55 @@ a { color: var(--gold); }
 .hero p { max-width: 620px; color: var(--ink-dim); font-size: 15.5px; line-height: 1.85; margin: 0 0 22px; }
 .hero p em { font-style: normal; color: var(--gold); }
 
+/* 书架上有书时，首屏让位给书：一段长文案收起来，按钮提到标题右侧，流水线压成一行 */
+.hero.compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  column-gap: 22px;
+  padding: 14px 0 16px;
+}
+.hero.compact .hero-eyebrow { grid-column: 1; margin-bottom: 8px; }
+.hero.compact h1 { grid-column: 1; font-size: clamp(24px, 2.6vw, 33px); letter-spacing: 4px; margin: 0; }
+.hero.compact > p:not(.hero-note) { display: none; }
+.hero.compact .hero-note { grid-column: 1 / -1; display: block; font-size: 12.2px; margin: 10px 0 0; color: var(--faint); }
+.hero.compact .hero-actions { grid-column: 2; grid-row: 1 / 3; align-self: center; margin: 0; }
+.hero.compact .pipeline { grid-column: 1 / -1; margin-top: 10px; gap: 5px; }
+.hero.compact .pipe-chip { padding: 3px 9px 3px 6px; font-size: 11.2px; }
+.hero.compact .pipe-chip i { width: 15px; height: 15px; font-size: 9.4px; }
+.hero.compact .pipe-arrow { font-size: 10.6px; }
+.hero.compact .hero-actions { margin-top: 14px; }
+
+/* 手机：首屏只留标题、一行流水线和两个按钮；长文案与说明收起来 */
+@media (max-width: 700px) {
+  .hero.compact { display: block; padding: 8px 0 14px; }
+  .hero.compact h1 { font-size: 24px; letter-spacing: 2px; line-height: 1.28; margin: 0 0 8px; }
+  .hero.compact .hero-note { display: none; }
+  .hero.compact .pipeline {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 3px;
+    margin-top: 8px;
+    -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent);
+    mask-image: linear-gradient(90deg, #000 92%, transparent);
+  }
+  .hero.compact .pipeline::-webkit-scrollbar { display: none; }
+  /* 横排滚动时每个 chip 都不许被压扁，否则文字会竖过来。
+     注意 chip 的 DOM 父级是 <span style="display:contents">，不能用 ">" 选。 */
+  .hero.compact .pipeline .pipe-chip,
+  .hero.compact .pipeline .pipe-arrow {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    word-break: keep-all;
+  }
+  .hero.compact .hero-actions { margin-top: 12px; }
+  .hero.compact .hero-actions .btn { flex: 1 1 auto; justify-content: center; }
+  .hero-eyebrow { font-size: 10px; letter-spacing: 3px; margin-bottom: 9px; }
+}
+.hero .hero-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 28px; }
+.hero.compact .hero-actions { margin-top: 14px; }
+
 .pipeline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 22px; }
 .pipe-chip {
   display: inline-flex;
@@ -264,7 +313,16 @@ a { color: var(--gold); }
 .section-head h2 { margin: 0; font-family: var(--serif); font-size: 21px; letter-spacing: 2px; font-weight: 600; }
 .section-head span { font-size: 12.5px; color: var(--faint); }
 
-.grid-projects { display: grid; grid-template-columns: repeat(auto-fill, minmax(272px, 1fr)); gap: 16px; }
+.grid-projects {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 18px;
+  align-items: stretch;
+}
+/* 卡片最多三列：1920 宽下四列会把按钮挤成两行 */
+@media (min-width: 1500px) {
+  .grid-projects { grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); max-width: 1180px; }
+}
 
 .project-card {
   position: relative;
@@ -298,6 +356,31 @@ a { color: var(--gold); }
 .project-card .stats { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--faint); border-top: 1px solid var(--line); padding-top: 11px; }
 .project-card .stats b { color: var(--ink-dim); font-weight: 600; }
 .project-card .row-actions { display: flex; gap: 8px; align-items: center; }
+
+/* 卡片底：状态一行，动作一行；按钮不再被 overflow 裁掉 */
+.project-card .card-foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.project-card .foot-status { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.project-card .foot-status-text {
+  font-size: 11.6px;
+  color: var(--faint);
+  letter-spacing: .02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-card .foot-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.project-card .foot-actions .btn { padding: 5px 9px; font-size: 11.8px; white-space: nowrap; }
+.project-card .foot-actions .foot-cta { margin-left: auto; }
+.project-card .foot-actions .foot-del { margin-left: auto; }
+.project-card .foot-actions .foot-del + .foot-cta { margin-left: 0; }
+.project-card .foot-actions .foot-cta:only-child { margin-left: auto; }
 
 .status-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
 .status-dot.ready { background: var(--good); }
@@ -1714,7 +1797,7 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   .slice-custom { flex-wrap: wrap; }
 }
 
-/* ���� ������壺��ҳ ���� */
+/* ���� ������壺��ҳ ���� */
 .settings-tabs {
   display: flex;
   gap: 6px;
@@ -1738,7 +1821,7 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
 .settings-tab:hover { color: var(--ink-dim); }
 .settings-tab.on { background: rgba(211, 168, 106, .16); color: var(--gold); }
 
-/* ���� ��ʾ�ʱ༭�� ���� */
+/* ���� ��ʾ�ʱ༭�� ���� */
 .prompt-grid { display: grid; grid-template-columns: 220px 1fr; gap: 16px; align-items: start; }
 .prompt-list { display: flex; flex-direction: column; gap: 2px; max-height: min(56vh, 520px); overflow: auto; padding-right: 4px; }
 .prompt-item {
