@@ -103,7 +103,29 @@ api.get('/providers', async (c) => {
 
 /* ─────────────────────────── 工程 ─────────────────────────── */
 
-api.get('/projects', (c) => c.json({ projects: listProjects() }))
+/**
+ * 正在跑的编译。
+ *
+ * 编译是 SSE：只要浏览器断开或服务重启，进程里的任务就没了，
+ * 但 meta.json 上还留着 status='compiling'——书架会永远显示「正在编译」。
+ * 用这张内存表来分辨「真的在编译」与「上次编译中途断了」。
+ */
+const activeCompiles = new Set<string>()
+
+/** 把僵尸 compiling 状态改成 error，让用户能点「重新编译」。 */
+function healMeta(meta: ProjectMeta): ProjectMeta {
+  if (meta.status !== 'compiling' || activeCompiles.has(meta.id)) return meta
+  const healed: ProjectMeta = {
+    ...meta,
+    status: 'error',
+    error: '上次编译中断了（服务重启或页面关掉了）。点「重新编译」可以从头再来。',
+    updatedAt: meta.updatedAt,
+  }
+  writeMeta(healed)
+  return healed
+}
+
+api.get('/projects', (c) => c.json({ projects: listProjects().map(healMeta) }))
 
 interface NewProjectBody {
   title?: string
@@ -144,6 +166,20 @@ api.post('/projects', async (c) => {
   return c.json({ project: meta })
 })
 
+/**
+ * 大文件直传：正文走原始 body，元信息走 query。
+ * 以万计的长篇用 JSON 传一次要多转义一层，还容易撞上行数上限。
+ */
+api.post('/projects/raw', async (c) => {
+  const q = c.req.query()
+  const text = (await c.req.text()).trim()
+  if (text.length < 300) {
+    return c.json({ error: '原文太短了：至少需要 300 字才能编译成一部可玩的文字游戏。' }, 400)
+  }
+  const meta = createProject((q['title'] ?? '').trim(), (q['author'] ?? '').trim(), text, q['adaptation'] ?? '')
+  return c.json({ project: meta })
+})
+
 api.post('/projects/demo', (c) => {
   const file = `${ASSETS_DIR}/demo-novel.md`
   if (!exists(file)) return c.json({ error: '演示小说不存在' }, 404)
@@ -154,8 +190,9 @@ api.post('/projects/demo', (c) => {
 
 api.get('/projects/:id', (c) => {
   const id = c.req.param('id')
-  const meta = readMeta(id)
-  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const raw = readMeta(id)
+  if (!raw) return c.json({ error: '工程不存在' }, 404)
+  const meta = healMeta(raw)
   return c.json({ project: meta, bible: readBible(id), blueprint: readBlueprint(id) })
 })
 
@@ -177,6 +214,7 @@ api.get('/projects/:id/compile', async (c) => {
 
   writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined })
   const settings = getSettings()
+  activeCompiles.add(id)
 
   return streamSSE(c, async (stream) => {
     const emit = (event: CompileEvent) => {
@@ -195,6 +233,8 @@ api.get('/projects/:id/compile', async (c) => {
       const fresh = readMeta(id) ?? meta
       writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
       emit({ type: 'error', message })
+    } finally {
+      activeCompiles.delete(id)
     }
     await stream.writeSSE({ data: '[done]' }).catch(() => {})
   })

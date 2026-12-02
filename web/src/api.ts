@@ -22,6 +22,22 @@ async function send<T>(url: string, method: 'POST' | 'PATCH' | 'DELETE', payload
 export const postJson = <T,>(url: string, payload?: unknown): Promise<T> => send<T>(url, 'POST', payload)
 export const patchJson = <T,>(url: string, payload?: unknown): Promise<T> => send<T>(url, 'PATCH', payload)
 
+/**
+ * 大文本直传：正文当原始 body 发，元信息塞 query。
+ * 几 MB 的长篇用 JSON 要多转义一层、还要在前端拼一个巨大的字符串，
+ * 这里直接发原文，浏览器与 Node 都少做一次拷贝。
+ */
+export async function postRaw<T>(url: string, text: string): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain; charset=utf-8' },
+    body: text,
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error((body as { error?: string }).error ?? `请求失败（${res.status}）`)
+  return body as T
+}
+
 export async function del<T = unknown>(url: string): Promise<T> {
   return send<T>(url, 'DELETE')
 }

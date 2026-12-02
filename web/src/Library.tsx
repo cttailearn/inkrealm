@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ProjectMeta } from '../../shared/types.ts'
-import { postJson } from './api.ts'
+import { postJson, postRaw } from './api.ts'
+import { countChars, countCharsLazily, estimateBytes, readFileWithProgress, sizeText } from './novel.ts'
 import { Empty, Modal, hueVar } from './ui.tsx'
 
 interface Props {
@@ -29,6 +30,23 @@ function ctaText(p: ProjectMeta): string {
   return '编译这本书'
 }
 
+/** 字数：大文本先给估值，空闲时再补精确值，避免粘贴几百万字时输入框卡住。 */
+function useCharCount(text: string): number {
+  const [chars, setChars] = useState(0)
+  useEffect(() => {
+    let exact = -1
+    const cancel = countCharsLazily(text, (next, isExact) => {
+      if (isExact) exact = next
+      setChars(next)
+    })
+    return () => {
+      cancel()
+      void exact
+    }
+  }, [text])
+  return chars
+}
+
 export default function Library({ projects, onOpen, onEdit, onRestart, onDelete, onRefresh }: Props) {
   const [showNew, setShowNew] = useState(false)
   const [title, setTitle] = useState('')
@@ -37,6 +55,14 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
   const [adaptation, setAdaptation] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  /* 导入大文件时的进度：几 M 的 txt 读起来要一两秒，不给反馈就像卡死了 */
+  const [importing, setImporting] = useState<{ name: string; size: number; pct: number } | null>(null)
+  /*
+   * 几百万字的正文塞进 <textarea> 会让浏览器排版一次就卡四百多毫秒，
+   * 所以大文件不铺到输入框里：只记住文件本身，等点「创建并编译」再读。
+   */
+  const [staged, setStaged] = useState<{ name: string; size: number; chars: number; text: string } | null>(null)
+  const textRef = useRef<HTMLTextAreaElement | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const totals = useMemo(() => {
@@ -45,13 +71,31 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
     return { turns, chars }
   }, [projects])
 
-  const chars = text.replace(/\s+/g, '').length
-  const ready = chars >= 300
+  const chars = useCharCount(text)
+  const stagedChars = staged ? staged.chars : 0
+  const totalChars = staged ? stagedChars : chars
+  const ready = totalChars >= 300
 
   async function importFile(file: File) {
-    const raw = await file.text()
-    setText(raw)
-    if (!title) setTitle(file.name.replace(/\.(txt|md|markdown)$/i, ''))
+    setImporting({ name: file.name, size: file.size, pct: 0 })
+    setError('')
+    try {
+      const raw = await readFileWithProgress(file, (pct) => setImporting((prev) => (prev ? { ...prev, pct } : prev)))
+      const count = countChars(raw)
+      if (file.size > 1_500_000) {
+        /* 大文件不铺进 textarea：浏览器排版一次就要几百毫秒，还会一直卡着滚动 */
+        setStaged({ name: file.name, size: file.size, chars: count, text: raw })
+        setText('')
+      } else {
+        setStaged(null)
+        setText(raw)
+      }
+      if (!title) setTitle(file.name.replace(/\.(txt|md|markdown)$/i, ''))
+    } catch {
+      setError('这个文件读不出来。如果是 .docx / .pdf，先另存成 .txt 再导入。')
+    } finally {
+      setImporting(null)
+    }
   }
 
   async function create() {
@@ -59,16 +103,27 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
     setBusy(true)
     setError('')
     try {
-      const res = await postJson<{ project: ProjectMeta }>('/api/projects', {
-        title: title.trim(),
-        author: author.trim(),
-        text,
-        adaptation: adaptation.trim(),
-      })
+      const body = staged ? staged.text : text
+      /* 超过 1.5MB 走原始 body：正文不转义、不在前端拼一个巨大的 JSON 字符串 */
+      const huge = estimateBytes(body) > 1_500_000
+      const res = huge
+        ? await postRaw<{ project: ProjectMeta }>(
+            `/api/projects/raw?title=${encodeURIComponent(title.trim())}&author=${encodeURIComponent(
+              author.trim(),
+            )}&adaptation=${encodeURIComponent(adaptation.trim())}`,
+            body,
+          )
+        : await postJson<{ project: ProjectMeta }>('/api/projects', {
+            title: title.trim(),
+            author: author.trim(),
+            text: body,
+            adaptation: adaptation.trim(),
+          })
       setShowNew(false)
       setTitle('')
       setAuthor('')
       setText('')
+      setStaged(null)
       setAdaptation('')
       onRefresh()
       onOpen(res.project)
@@ -250,13 +305,13 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
           footer={
             <>
               <span className="faint" style={{ marginRight: 'auto', fontSize: 12 }}>
-                已识别 {chars.toLocaleString()} 字{ready ? '' : '（至少 300 字）'}
+                已识别 {totalChars.toLocaleString()} 字{ready ? '' : '（至少 300 字）'}
               </span>
               <button className="btn ghost" onClick={() => setShowNew(false)}>
                 取消
               </button>
               <button className="btn primary" onClick={create} disabled={!ready || busy}>
-                {busy ? '创建中…' : '创建并编译'}
+                {busy ? (staged ? '正在上传原文…' : '创建中…') : '创建并编译'}
               </button>
             </>
           }
@@ -275,9 +330,18 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
           <div className="field">
             <label style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               原文
-              <button className="btn small ghost" onClick={() => fileRef.current?.click()}>
-                导入 .txt / .md
+              <button className="btn small ghost" onClick={() => fileRef.current?.click()} disabled={Boolean(importing)}>
+                {importing ? '读取中…' : staged ? '换一个文件' : '导入 .txt / .md'}
               </button>
+              {importing ? (
+                <span className="import-pill" title={importing.name}>
+                  <span className="import-name">{importing.name}</span>
+                  <span className="import-bar">
+                    <i style={{ width: `${Math.round(importing.pct * 100)}%` }} />
+                  </span>
+                  <span className="faint">{sizeText(importing.size)}</span>
+                </span>
+              ) : null}
               <input
                 ref={fileRef}
                 type="file"
@@ -290,13 +354,51 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
                 }}
               />
             </label>
-            <textarea
-              className="textarea"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder="把小说全文粘贴在这里。支持「第一章 …」这类标题，没有标题也能自动按篇幅分章。"
-              style={{ minHeight: 260 }}
-            />
+            {staged ? (
+              /* 大文件不铺进 textarea：一千万字排版一次要几百毫秒，还拖累滚动 */
+              <div className="staged-file">
+                <div className="staged-main">
+                  <span className="staged-name">{staged.name}</span>
+                  <span className="faint">
+                    {sizeText(staged.size)} · {staged.chars.toLocaleString()} 字
+                  </span>
+                </div>
+                <p className="faint staged-note">
+                  这么长的正文不铺开写进输入框——铺开会把浏览器卡住。原样留在内存里，点「创建并编译」直接上传。
+                </p>
+                <button
+                  className="btn small ghost"
+                  onClick={() => {
+                    setStaged(null)
+                    window.setTimeout(() => textRef.current?.focus(), 30)
+                  }}
+                >
+                  改用粘贴
+                </button>
+              </div>
+            ) : (
+              <textarea
+                ref={textRef}
+                className="textarea"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onPaste={(e) => {
+                  /* 粘贴几百万字同样会把浏览器卡住：直接转成暂存卡，别往 DOM 里塞 */
+                  const pasted = e.clipboardData.getData('text')
+                  if (pasted.length <= 1_500_000) return
+                  e.preventDefault()
+                  setStaged({
+                    name: '粘贴的正文',
+                    size: estimateBytes(pasted),
+                    chars: countChars(pasted),
+                    text: pasted,
+                  })
+                  setText('')
+                }}
+                placeholder="把小说全文粘贴在这里。支持「第一章 …」这类标题，没有标题也能自动按篇幅分章。"
+                style={{ minHeight: 260 }}
+              />
+            )}
           </div>
           <div className="field">
             <label>改编要求（可留空）</label>
