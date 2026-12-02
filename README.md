@@ -305,6 +305,7 @@ pnpm shots       # Playwright 截图到 _screens/（需本机已装 chromium）
 pnpm seed        # 把书架清空并预置一本已编译好的演示书
 pnpm check:editor # 编辑器的端到端自测（改场景 / 加选项 / AI 补分支 / 立刻可玩）
 pnpm check:extend # 续编自测：先编 12 章 → 试走到末尾（不该通关）→ 续编到 24 章 → 核对老场景没被改
+pnpm check:shelf  # 书架自测：三种宽度下量卡片、底栏、主按钮有没有被挤或被裁
 pnpm check:import # 大文件导入压测：流式读、字数统计、原始 body 上传各花多少毫秒
 pnpm check:storage # 把 data/ 的落盘结构、存档字段、原子写临时文件逐条对着磁盘核对
 MODEL_KEY=sk-... pnpm live --chapters 100 --novel <文件>   # 真实模型跑长书
