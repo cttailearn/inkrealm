@@ -12,9 +12,13 @@ const exe = `${process.env.LOCALAPPDATA}\\ms-playwright\\chromium-1234\\chrome-w
 const out = '_screens'
 mkdirSync(out, { recursive: true })
 
-// 清空书架，保证从「空态」开始演示
+// 清掉截图脚本自己建的那几本（按标题判断），别把用户手里真实编译过的书删了
 const list = await fetch(`${base}/api/projects`).then((r) => r.json())
-for (const p of list.projects) await fetch(`${base}/api/projects/${p.id}`, { method: 'DELETE' })
+const OUR_TITLES = new Set(['烛龙引', 'demo'])
+for (const p of list.projects) {
+  if (!OUR_TITLES.has(p.title)) continue
+  await fetch(`${base}/api/projects/${p.id}`, { method: 'DELETE' })
+}
 
 // 截图要稳定又快：编译临时切回本地引擎，拍完再把原来的模型设置换回来
 const post = (url, body) =>
@@ -62,7 +66,8 @@ const shot = async (name) => {
 }
 
 await page.goto(base, { waitUntil: 'networkidle' })
-await shot('library-empty')
+const shelfEmpty = (await page.locator('.project-card').count()) === 0
+await shot(shelfEmpty ? 'library-empty' : 'library')
 
 await page.getByRole('button', { name: /模型设置/ }).first().click()
 await shot('settings')
@@ -84,7 +89,7 @@ await playBtn.waitFor({ timeout: 120000 })
 await shot('compile-done')
 
 await playBtn.click()
-await page.locator('.reader-page').first().waitFor({ timeout: 20000 })
+await page.locator('.reader-flow').first().waitFor({ timeout: 20000 })
 await shot('game-opening')
 
 // 继续读：右滑（←/→ 或滚轮）翻到下一屏
@@ -97,7 +102,7 @@ await shot('game-choices')
 
 // 第一回合：点第一条（通常是「循着原典」），正文整段换成小说原文
 await page.locator('.choice-row').first().click()
-await page.locator('.reader-page .choice-page, .choice-page').first().waitFor({ timeout: 20000 })
+await page.locator('.choice-col .choice-row').first().waitFor({ timeout: 20000 })
 await page.waitForTimeout(400)
 await shot('game-turn-done')
 
@@ -107,7 +112,7 @@ const rows = page.locator('.choice-row')
 const side = rows.filter({ has: page.locator('.kind.side') }).first()
 const target = (await side.count()) ? side : rows.first()
 await target.click()
-await page.locator('.choice-page').first().waitFor({ timeout: 20000 })
+await page.locator('.choice-col .choice-row').first().waitFor({ timeout: 20000 })
 await page.waitForTimeout(400)
 await shot('game-second-turn')
 

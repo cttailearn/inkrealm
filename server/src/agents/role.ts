@@ -33,6 +33,8 @@ export interface RoleRunOptions {
   onDelta?: (delta: string) => void
   /** 记录在 trace.raw 里的截断上限 */
   rawLimit?: number
+  /** 单次调用最长等待毫秒数（默认 240s） */
+  timeoutMs?: number
 }
 
 export interface RoleRunResult {
@@ -48,6 +50,9 @@ function textOf(message: Message): string {
     .filter(Boolean)
     .join('')
 }
+
+/** 单次角色调用最长等多久：模型端卡住时不能把整次编译吊死。 */
+const DEFAULT_TIMEOUT_MS = 240_000
 
 /** 跑一次角色智能体，返回纯文本 + 调用轨迹。 */
 export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
@@ -74,6 +79,13 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     }
   })
 
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    agent.abort()
+  }, timeoutMs)
+
   const onAbort = () => agent.abort()
   options.signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -83,8 +95,13 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
   } catch (err) {
     failure = err
   } finally {
+    clearTimeout(timer)
     options.signal?.removeEventListener('abort', onAbort)
     off()
+  }
+
+  if (timedOut) {
+    throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 超时：${Math.round(timeoutMs / 1000)} 秒没有响应`, options.agent)
   }
 
   const messages = agent.state.messages ?? []

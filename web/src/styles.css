@@ -91,6 +91,8 @@ a { color: var(--gold); }
   background: rgba(10, 11, 13, 0.82);
   backdrop-filter: blur(18px) saturate(140%);
 }
+/* 面包屑（/ 书名 / 状态）可以缩，模型名和按钮不能被挤出去 */
+.topbar > .faint { min-width: 0; overflow: hidden; }
 
 .brand { display: flex; align-items: center; gap: 12px; cursor: pointer; user-select: none; }
 
@@ -400,6 +402,26 @@ a { color: var(--gold); }
 .scene-card h3 { margin: 0 0 3px; font-family: var(--serif); font-size: 17px; letter-spacing: 1.4px; font-weight: 600; }
 .scene-card .where { font-size: 11.5px; color: var(--gold); letter-spacing: 1px; }
 .scene-card .obj { margin-top: 9px; font-size: 12.2px; color: var(--muted); line-height: 1.7; border-top: 1px solid var(--line); padding-top: 9px; }
+/* 这一场要做的事：左栏场景卡里的一行小字 */
+.scene-goal{
+  margin-top:10px;padding-top:9px;border-top:1px solid var(--line);
+  font-size:12.4px;line-height:1.7;color:var(--ink-dim);
+}
+.scene-goal .goal-label{
+  display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;
+  background:rgba(211,168,106,.12);color:var(--gold);
+  font-family:var(--sans);font-size:10.6px;letter-spacing:.1em;vertical-align:1px;
+}
+/* 在场的人亮一点，不在场的退到背景里 */
+.actor{opacity:.55;transition:opacity .2s}
+.actor.here{opacity:1}
+.here-tag{
+  margin-left:6px;padding:0 5px;border-radius:4px;
+  background:rgba(121,168,154,.14);color:var(--jade);
+  font-size:10.2px;letter-spacing:.08em;vertical-align:1px;
+}
+.progress-block{margin-top:12px}
+.progress-block .row{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:5px}
 
 .stat { margin-bottom: 11px; }
 .stat .row { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 5px; }
@@ -451,7 +473,7 @@ a { color: var(--gold); }
 .action-echo b { color: var(--ink-dim); font-weight: 500; }
 .action-echo::before { content: "› "; color: var(--cinnabar); }
 
-.narration { font-family: var(--serif); font-size: 16.5px; line-height: 2.02; color: #e4dfd5; letter-spacing: 0.35px; }
+.narration { font-family: var(--serif); font-size: 17.2px; line-height: 1.98; color: #e8e3d9; letter-spacing: 0.3px; }
 .narration p { margin: 0 0 1.05em; text-indent: 2em; }
 .narration p:last-child { margin-bottom: 0; }
 .narration .cursor { display: inline-block; width: 8px; height: 1.05em; background: var(--gold); vertical-align: -0.16em; animation: blink 1s steps(2) infinite; margin-left: 2px; }
@@ -537,13 +559,13 @@ a { color: var(--gold); }
 
 /* ─────────────────────────── 响应式 ─────────────────────────── */
 
-@media (max-width: 1120px) {
+@media (max-width: 1280px) {
   .table { grid-template-columns: 232px minmax(0, 1fr); }
   .table-col.right { display: none; }
   .compile-grid { grid-template-columns: 320px minmax(0, 1fr); }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 980px) {
   .table { grid-template-columns: 1fr; }
   .table-col.left { display: none; }
   .compile-grid { grid-template-columns: 1fr; }
@@ -552,6 +574,14 @@ a { color: var(--gold); }
   .row2, .row3 { grid-template-columns: 1fr; }
   .topbar { padding: 12px 16px; gap: 10px; }
   .brand-text span { display: none; }
+  .topbar > .faint { max-width: 40vw; }
+}
+
+@media (max-width: 560px) {
+  .topbar { padding: 10px 12px; gap: 8px; }
+  .model-pill span.lbl { display: none; }
+  .seal { width: 32px; height: 32px; font-size: 17px; border-radius: 9px; }
+  .brand-text b { font-size: 17px; letter-spacing: 2px; }
 }
 
 /* 智能体调用：默认只显示一句人话，点开才看原始输出 */
@@ -587,27 +617,36 @@ a { color: var(--gold); }
 }
 
 /* ── AVG：选项列表 ── */
+.composer-head{
+  display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  margin:0 0 12px;padding-bottom:9px;
+  border-bottom:1px solid var(--line);
+  font-family:var(--serif);font-size:16.6px;color:var(--ink);
+  letter-spacing:.02em;
+}
+.composer-head .muted{font-family:var(--sans);font-size:11.6px;letter-spacing:.06em;text-align:right}
+
 .choice-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   margin-bottom: 10px;
 }
 .choice-row {
   display: grid;
-  grid-template-columns: 22px 1fr auto;
+  grid-template-columns: 24px 1fr auto;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
   text-align: left;
-  padding: 9px 12px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.03);
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.032);
   border: 1px solid rgba(255, 255, 255, 0.07);
   color: var(--ink);
   font-family: var(--serif);
-  font-size: 14.4px;
-  line-height: 1.6;
+  font-size: 15.4px;
+  line-height: 1.65;
   cursor: pointer;
   transition:
     background 0.16s ease,
@@ -678,12 +717,12 @@ a { color: var(--gold); }
 .choice-row .kind.lock {
   color: var(--faint);
 }
-.choice-row.locked {
-  opacity: 0.42;
-}
-.choice-row.locked .txt {
-  text-decoration: line-through;
-  text-decoration-color: rgba(255, 255, 255, 0.18);
+.choice-row.locked { opacity: 0.46; }
+.choice-row.locked:hover { transform: none; }
+.choice-row.locked .txt { text-decoration: none; }
+/* 键盘玩家也要看得见自己停在哪一条 */
+.choice-row:focus-visible,.pager:focus-visible,.edge:focus-visible,.rt-btn:focus-visible{
+  outline:2px solid rgba(211,168,106,.62);outline-offset:2px;
 }
 .choice-row.secret:not(.locked) {
   border-color: rgba(185, 143, 196, 0.22);
@@ -808,10 +847,10 @@ a { color: var(--gold); }
 .game-page .table-col{overflow:hidden}
 .game-page .side-scroll{height:100%}
 .game-page .story{height:100%}
-.turn-head{display:flex;align-items:baseline;gap:10px}
+.turn-head{display:flex;align-items:baseline;gap:10px;margin:0 0 16px}
 /* ── 分镜：旁白一句一段，台词单独成行 ── */
-.script .narration{margin:0 0 12px;text-indent:2em}
-.script .say-line{margin:2px 0 13px;padding-left:12px;border-left:2px solid rgba(211,168,106,.24);font-size:16px;line-height:1.92;color:#ded7c9;text-indent:0}
+.script .narration{margin:0 0 15px;text-indent:2em}
+.script .say-line{margin:3px 0 16px;padding-left:14px;border-left:2px solid rgba(211,168,106,.26);font-size:16.7px;line-height:1.9;color:#e0d9cb;text-indent:0;text-shadow:none}
 .script .say-line .say-name{margin-right:2px}
 .script .say-line.kind-rewrite{border-left-color:rgba(121,168,154,.5)}
 .script .say-line.kind-added{border-left-color:rgba(194,73,47,.55)}
@@ -839,23 +878,111 @@ a { color: var(--gold); }
 .hook-label{flex:none;font-size:10.5px;letter-spacing:.16em;color:var(--gold);border:1px solid rgba(211,168,106,.28);border-radius:999px;padding:1px 7px;transform:translateY(-1px)}
 
 /* ── 游玩页：一屏一页，左右滑动读正文 ── */
-.table-col.center{min-width:0;min-height:0}
+.table-col.center{min-width:0;min-height:0;display:flex;flex-direction:column}
+
+/* 阅读区顶上那条：现在在第几回合、哪一场、原文第几章，还有读到这一场的哪儿了 */
+.reader-top{
+  position:relative;
+  flex:none;display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:10px clamp(20px,3.4vw,44px) 11px;
+  border-bottom:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(20,24,29,.72),rgba(10,11,13,.5));
+  min-height:40px;
+}
+.rt-left{min-width:0;display:flex;align-items:baseline;gap:10px}
+.rt-right{flex:none;display:flex;align-items:center;gap:12px}
+.rt-turn{flex:none;font-size:11.2px;letter-spacing:.16em;color:var(--gold);font-variant-numeric:tabular-nums}
+.rt-scene{
+  min-width:0;flex:0 1 auto;font-family:var(--serif);font-size:14.6px;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.rt-src{
+  min-width:0;flex:0 1 auto;font-size:11.4px;color:var(--faint);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.rt-page{font-size:11.6px;letter-spacing:.08em;color:var(--muted);font-variant-numeric:tabular-nums}
+.rt-page em{font-style:normal;color:var(--faint);padding:0 2px}
+.rt-btn{
+  border:1px solid var(--line);background:rgba(255,255,255,.02);color:var(--muted);
+  font-size:11.4px;padding:3px 9px;border-radius:999px;cursor:pointer;
+  transition:color .16s,border-color .16s,background .16s;
+}
+.rt-btn:hover{color:var(--ink);border-color:rgba(211,168,106,.4);background:rgba(211,168,106,.08)}
+/* 进度条贴着顶栏底边，像书读到哪儿的那道折痕 */
+.rt-meter{position:absolute;left:0;right:0;bottom:-1px;height:2px;background:transparent;overflow:hidden}
+.rt-meter i{display:block;height:100%;background:linear-gradient(90deg,rgba(211,168,106,.35),var(--gold));transition:width .28s ease}
+
+.reader-wrap{position:relative;flex:1;min-height:0;display:flex}
+/* 左右两边还压着书页的时候，给一条淡淡的阴影提示「还能往这边翻」 */
+.reader-wrap::before,.reader-wrap::after{
+  content:"";position:absolute;top:0;bottom:0;width:34px;z-index:2;pointer-events:none;
+  transition:opacity .24s;
+}
+.reader-wrap::before{left:0;background:linear-gradient(90deg,rgba(8,9,11,.72),transparent)}
+.reader-wrap::after{right:0;background:linear-gradient(270deg,rgba(8,9,11,.72),transparent)}
+.reader-wrap.at-start::before,.reader-wrap.at-end::after{opacity:0}
+/* 新的一回合：正文轻轻亮一下，像翻过一页 */
+.reader-wrap.turn-in .reader-flow{animation:pageIn .26s ease-out}
+@keyframes pageIn{from{opacity:.35;transform:translateY(3px)}to{opacity:1;transform:none}}
 .reader{
-  flex:1;display:flex;min-height:0;
+  flex:1;min-height:0;position:relative;
   overflow-x:auto;overflow-y:hidden;
-  scroll-snap-type:x mandatory;
   overscroll-behavior-x:contain;
   scrollbar-width:none;
 }
+/* 分栏读：一整场正文交给浏览器排进多栏，一栏就是一屏。
+   栏宽由 JS 写进容器宽度（= 列数 × 屏宽），所以一栏正好占满一屏。 */
+.reader-flow{
+  flex:none;height:100%;
+  column-gap:0;column-fill:auto;
+  padding-top:30px;padding-bottom:34px;
+  box-sizing:border-box;
+}
+.reader-flow > .flow-col{height:auto;padding:0}
+/* 每段自己留左右白边：栏是满屏宽，文字却保持在 820 以内，不靠容器 padding。 */
+.reader-flow .flow-col > *{margin-left:var(--pad-x,58px);margin-right:var(--pad-x,58px)}
+.flow-col.choice-col{
+  break-before:column;
+  height:100%;
+  display:flex;flex-direction:column;justify-content:center;
+  padding-top:0;
+}
+/* 右栏 / 左栏里过长的简介：折到六行，剩下的留给滚动，别把整栏顶满 */
+.world-synopsis,.scene-summary{
+  display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;
+}
+.world-synopsis{-webkit-line-clamp:6}
+.scene-summary{-webkit-line-clamp:5}
+/* 句子不跨栏：宁可一栏底部留白，也不让一句话被切到下一屏 */
+.script .narration,.script .say-line,.say-wrap,.turn-head,.hook-line,.choice-row,.check-block{break-inside:avoid}
+/* 量尺：屏外一份同样宽度的副本，只量高度。 */
+.measure-flow{
+  position:absolute;left:0;top:0;width:100%;height:auto;z-index:-1;
+  visibility:hidden;pointer-events:none;
+}
+.measure-flow .measure-col{padding:0}
 .reader::-webkit-scrollbar{display:none}
+
+/* 大屏上左右两侧留白太多，就让它变成翻页的手：鼠标过去才显形 */
+.edge{
+  position:absolute;top:50%;transform:translateY(-50%);z-index:3;
+  width:38px;height:76px;display:flex;align-items:center;justify-content:center;
+  border:0;background:transparent;color:rgba(233,228,218,.28);
+  font-family:var(--serif);font-size:30px;line-height:1;cursor:pointer;
+  transition:color .18s,background .18s,opacity .18s;opacity:.55;
+}
+.edge.left{left:2px}
+.edge.right{right:2px}
+.edge:hover:not(:disabled){color:var(--ink);background:radial-gradient(closest-side,rgba(211,168,106,.12),transparent 78%)}
+.edge:disabled{opacity:.1;cursor:default}
 .reader-page{
   flex:0 0 100%;width:100%;height:100%;
   scroll-snap-align:start;scroll-snap-stop:always;
   display:flex;flex-direction:column;position:relative;overflow:hidden;
 }
 .reader-inner{
-  flex:1;overflow-y:auto;width:100%;max-width:760px;margin:0 auto;
-  padding:26px clamp(22px,4vw,64px) 58px;
+  flex:1;overflow-y:auto;width:100%;max-width:820px;margin:0 auto;
+  padding:30px clamp(22px,3.4vw,58px) 44px;
   scrollbar-width:thin;
 }
 .reader-inner .turn-head{margin-bottom:18px}
@@ -863,15 +990,36 @@ a { color: var(--gold); }
   min-width:0;flex:1;color:var(--muted);font-size:12.4px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-.turn-src{flex:none;max-width:46%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.page-foot{
-  position:absolute;right:clamp(22px,4vw,64px);bottom:10px;
-  font-size:11px;letter-spacing:.14em;color:var(--faint);font-variant-numeric:tabular-nums;
+.turn-scene{
+  min-width:0;flex:1;font-family:var(--serif);font-size:15px;color:var(--ink-dim);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-.reader-page.choice-page{background:linear-gradient(180deg,rgba(194,73,47,.055),transparent 46%)}
-.choice-page .reader-inner{display:flex;flex-direction:column;justify-content:center}
-.choice-page .check-block,.choice-page .delta-line{margin-bottom:14px}
-.choice-foot{margin:16px 0 0;line-height:1.85}
+.turn-src{flex:none;max-width:46%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.choice-foot{margin:14px 0 0;line-height:1.8}
+
+/* 选项页：结算在上、选择在下，像一张摊开的分支图 */
+.result-card{
+  display:flex;flex-direction:column;gap:12px;margin-bottom:18px;
+  padding:14px 16px;border:1px solid var(--line);border-radius:12px;
+  background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0));
+}
+.result-card:empty{display:none}
+.result-card .check-block,.result-card .delta-line{margin:0}
+.choice-sheet{
+  padding:16px 16px 14px;border:1px solid rgba(211,168,106,.16);border-radius:14px;
+  background:
+    radial-gradient(120% 90% at 0% 0%,rgba(211,168,106,.07),transparent 62%),
+    linear-gradient(180deg,rgba(24,28,34,.72),rgba(16,19,23,.62));
+}
+.composer-head{align-items:center;margin:0 0 12px;padding:0 0 11px}
+.sheet-title{font-family:var(--serif);font-size:16.6px;color:var(--ink);letter-spacing:.02em}
+/* 选项页顶端：这一场是哪儿、要做什么——选之前先想起自己在干什么 */
+.choice-ctx{
+  display:flex;flex-direction:column;gap:3px;margin-bottom:14px;padding-bottom:12px;
+  border-bottom:1px dashed rgba(211,168,106,.18);
+}
+.ctx-scene{font-family:var(--serif);font-size:15px;color:var(--ink-dim);letter-spacing:.04em}
+.ctx-goal{font-size:12.2px;line-height:1.7;color:var(--muted)}
 
 .reader-bar{
   flex:none;display:flex;align-items:center;gap:10px;
@@ -891,11 +1039,17 @@ a { color: var(--gold); }
 .dot:hover{background:var(--dim)}
 .dot.on{width:16px;border-radius:3px;background:var(--gold)}
 .pager-count{font-variant-numeric:tabular-nums;flex:none}
-.pager-hint{flex:none}
+.pager-hint{flex:none;display:inline-flex;align-items:center;gap:4px}
+kbd{
+  display:inline-block;min-width:16px;padding:1px 5px;margin:0 1px;
+  border:1px solid var(--line-strong);border-bottom-width:2px;border-radius:5px;
+  background:rgba(255,255,255,.03);color:var(--ink-dim);
+  font-family:var(--sans);font-size:10.4px;line-height:1.45;text-align:center;
+}
 .history-scroll{max-height:min(70vh,720px);overflow:auto;padding-right:8px}
 
-@media (max-width:1120px){.pager-hint{display:none}}
-@media (max-width:860px){
+@media (max-width:1280px){.pager-hint{display:none}}
+@media (max-width:980px){
   .reader-inner{padding:20px 18px 38px}
   .reader-bar{padding:7px 12px;gap:7px}
   .page-foot{right:18px}

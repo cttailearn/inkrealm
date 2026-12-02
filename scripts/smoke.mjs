@@ -54,6 +54,34 @@ const cjk = (s) => (s ?? '').replace(/[^\u4e00-\u9fa5]/g, '')
 const health = await json('/api/health')
 log(`✔ 服务在线：${health.name} v${health.version}`)
 
+/**
+ * 冒烟只验引擎与装配，不验模型文笔：一律用本地引擎跑，跑完把用户的模型设置原样放回。
+ * （真实模型的实测走 scripts/live.mjs）
+ */
+const before = await json('/api/settings')
+const prev = before.settings
+if (prev.provider !== 'inkrealm-local') {
+  await json('/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'inkrealm-local', model: 'inkrealm-storyteller', temperature: 0.85 }),
+  })
+  log(`✔ 编译临时切到本地引擎（原为 ${prev.provider} / ${prev.model}，结束后放回）`)
+}
+const restore = async () => {
+  if (prev.provider === 'inkrealm-local') return
+  await json('/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      provider: prev.provider,
+      model: prev.model,
+      baseUrl: prev.baseUrl,
+      temperature: prev.temperature,
+    }),
+  }).catch(() => {})
+}
+
 const demo = await json('/api/projects/demo', { method: 'POST' })
 const project = demo.project
 log(`✔ 演示工程：${project.title} (${project.id}) ${project.stats.sourceChars} 字`)
@@ -206,6 +234,7 @@ log(`  走过场景：${Array.from(seenScenes).join(' → ')}`)
 log(`  时钟：${JSON.stringify(session.session.state.clocks)}`)
 
 /* ── 最后一件事：游玩期不该有任何模型调用 ── */
+await restore()
 const settings = await json('/api/settings')
 const modelLabel = settings.settings.provider === 'inkrealm-local' ? '本地引擎（不联网）' : `${settings.settings.provider} · ${settings.settings.model}`
 log(`✔ 当前模型：${modelLabel}（只在编译期用过一次；上面四回合全程无模型调用）`)
