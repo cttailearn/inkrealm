@@ -47,8 +47,8 @@ import {
 } from '../store/projects.ts'
 import { DEFAULT_SETTINGS, getSettings, parseSettingsPatch, publicSettings } from '../llm/settings.ts'
 import { deleteProfile, getProfile, listProfiles, saveProfile } from '../llm/profiles.ts'
-import { probeModels } from '../llm/probe.ts'
-import type { ProbeRequest, ProfileEntry } from '../../../shared/types.ts'
+import { probeModels, testConnection } from '../llm/probe.ts'
+import type { ProbeRequest, ProfileEntry, TestRequest } from '../../../shared/types.ts'
 import { isAgentKey, listPrompts, resetPrompts, savePrompt } from '../agents/prompts-store.ts'
 import { PROVIDER_PRESETS, modelsOf, presetOf } from '../llm/providers.ts'
 import { exists } from '../util/fsx.ts'
@@ -124,8 +124,14 @@ api.post('/models/probe', async (c) => {
   return c.json(result)
 })
 
-/** 单个模型的能力：上下文、输出上限、多模态、推理强度。 */
-api.get('/models/profile', (c) => {
+/** 真的发一句话过去，验证这一整套配置（密钥 / 模型名 / 推理强度 / 上限）通不通。 */
+api.post('/models/test', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Partial<TestRequest>
+  const result = await testConnection(body, getSettings())
+  return c.json(result)
+})
+
+/** 单个模型的能力：上下文、输出上限、多模态、推理强度。 */api.get('/models/profile', (c) => {
   const provider = c.req.query('provider') ?? ''
   const model = c.req.query('model') ?? ''
   if (!provider || !model) return c.json({ error: '需要 provider 与 model' }, 400)

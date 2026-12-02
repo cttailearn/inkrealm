@@ -1094,6 +1094,23 @@ a { color: var(--gold); }
 .chip em { font-style: normal; color: var(--muted); margin-left: 6px; font-size: 11px; }
 .ending-kind { font-size: 11px; letter-spacing: 2.4px; color: var(--gold); text-transform: uppercase; }
 
+/* 连接测试的结果条：失败时整条会说明到底哪一步不通 */
+.test-line {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  margin-top: 10px; padding: 10px 13px; border-radius: 10px;
+  font-size: 12.6px; line-height: 1.7;
+  border: 1px solid transparent;
+}
+.test-line.ok { border-color: rgba(121, 168, 154, .3); background: rgba(121, 168, 154, .08); }
+.test-line.no { border-color: rgba(194, 73, 47, .3); background: rgba(194, 73, 47, .07); }
+.test-line b { font-weight: 600; letter-spacing: .06em; }
+.test-line.ok b { color: var(--jade); }
+.test-line.no b { color: var(--cinnabar-ink); }
+.test-line .who { font-family: var(--mono); font-size: 11.6px; color: var(--ink); }
+.test-line .ms { color: var(--muted); font-family: var(--mono); font-size: 11.4px; }
+.test-line .said { flex: 1 1 240px; min-width: 0; color: var(--ink); word-break: break-word; }
+.test-line .tokens { color: var(--muted); font-family: var(--mono); font-size: 11.4px; }
+
 /* 继续读：原文分屏，读完才给选项 */
 .read-on{width:100%;justify-content:center;padding:11px 16px;font-size:13.5px;letter-spacing:.04em}
 

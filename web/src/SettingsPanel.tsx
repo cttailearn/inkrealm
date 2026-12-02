@@ -1,5 +1,12 @@
 import { useEffect, useState } from 'react'
-import type { ProfileEntry, ProbeResult, ProviderInfo, ReasoningEffort, Settings } from '../../shared/types.ts'
+import type {
+  ProfileEntry,
+  ProbeResult,
+  ProviderInfo,
+  ReasoningEffort,
+  Settings,
+  TestResult,
+} from '../../shared/types.ts'
 import { REASONING_LABELS, REASONING_LEVELS } from '../../shared/types.ts'
 import { getJson, postJson } from './api.ts'
 import type { SettingsPayload } from './kinds.ts'
@@ -14,6 +21,12 @@ interface Props {
 }
 
 type Tab = 'model' | 'compile' | 'prompts'
+
+/** 毫秒数转成人看的长度：1707 → 1.7s，25152 → 25.2s */
+function ms(value?: number): string {
+  if (!value || value < 0) return '—'
+  return value < 1000 ? `${Math.round(value)}ms` : `${(value / 1000).toFixed(1)}s`
+}
 
 const TABS: { key: Tab; label: string; hint: string }[] = [
   { key: 'model', label: '模型', hint: '接哪家的模型、密钥、能力与推理强度' },
@@ -40,6 +53,8 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
   const [vision, setVision] = useState(s.vision)
   const [probed, setProbed] = useState<ProbeResult | null>(null)
   const [probing, setProbing] = useState(false)
+  const [testResult, setTestResult] = useState<TestResult | null>(null)
+  const [testing, setTesting] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
@@ -68,6 +83,17 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
     }
     // 只在来源或模型名变化时回读，改别的字段不该触发
   }, [provider, model, isLocal])
+
+  // 自定义端点在目录里没有模型清单；一打开就自动拉一次，省得用户先点按钮才知道有这个功能
+  useEffect(() => {
+    if (isLocal) return
+    if (probed) return
+    if (!baseUrl.trim() && !current?.baseUrl) return
+    if (current?.models.length) return
+    void pullModels()
+    // 只在切换来源时试一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider, isLocal])
 
   function chooseProvider(id: string) {
     setProvider(id)
@@ -104,6 +130,31 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setProbing(false)
+    }
+  }
+
+  async function runTest() {
+    setTesting(true)
+    setError('')
+    setTestResult(null)
+    try {
+      const res = await postJson<TestResult>('/api/models/test', {
+        provider,
+        model,
+        baseUrl,
+        temperature,
+        reasoning,
+        contextWindow,
+        maxTokens,
+        vision,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      })
+      setTestResult(res)
+      if (!res.ok && res.error) setError('')
+    } catch (err) {
+      setTestResult({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setTesting(false)
     }
   }
 
@@ -213,26 +264,38 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
           <div className="row2">
             <div className="field">
               <label>模型名</label>
-              <input
-                className="input"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder={isLocal ? 'inkrealm-storyteller' : '例如 deepseek-chat / gpt-5-mini'}
-                list={isLocal ? undefined : 'inkrealm-models'}
-                disabled={isLocal}
-              />
-              {!isLocal && choices.length ? (
-                <>
-                  <datalist id="inkrealm-models">
-                    {choices.map((id) => (
-                      <option key={id} value={id} />
-                    ))}
-                  </datalist>
-                  <span className="sub">
-                    {probed?.models?.length ? '拉取到' : '目录里有'} {choices.length} 个模型可选，输入框支持下拉提示；也可以手填任意模型名。
-                  </span>
-                </>
-              ) : null}
+              <div className="row-inline" style={{ width: '100%' }}>
+                <input
+                  className="input"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={isLocal ? 'inkrealm-storyteller' : '例如 deepseek-chat / gpt-5-mini'}
+                  disabled={isLocal}
+                  style={{ flex: 1 }}
+                />
+                <select
+                  className="select"
+                  style={{ width: 214, flex: 'none' }}
+                  value={choices.includes(model) ? model : ''}
+                  onChange={(e) => e.target.value && setModel(e.target.value)}
+                  disabled={isLocal || !choices.length}
+                  title={choices.length ? '从拉取到的模型里挑一个' : '先点「拉取模型」'}
+                >
+                  <option value="">{isLocal ? '—' : choices.length ? `选一个（${choices.length}）` : '先拉取模型'}</option>
+                  {choices.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <span className="sub">
+                {probed?.models?.length
+                  ? `已从端点拉到 ${choices.length} 个模型；也可以直接手填任意模型名。`
+                  : current?.models.length
+                    ? `内置目录里有 ${choices.length} 个模型名；点「拉取模型」可换成端点真实列表。`
+                    : '直接手填模型名即可；填好地址与密钥后可以点「拉取模型」。'}
+              </span>
             </div>
             <div className="field">
               <label>接口地址（可选）</label>
@@ -242,9 +305,7 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder={current?.baseUrl ? `留空使用 ${current.baseUrl}` : 'https://…/v1'}
               />
-              <span className="sub">
-                填好后点下面的「拉取模型」，就能看到这个端点真正提供哪些模型。
-              </span>
+              <span className="sub">填好后点下面的「拉取模型」，就能看到这个端点真正提供哪些模型。</span>
             </div>
           </div>
 
@@ -258,7 +319,7 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
               placeholder={isLocal ? '本地引擎不需要密钥' : payload.hasKey ? '已保存，留空则保持不变' : '粘贴你的密钥'}
               disabled={isLocal}
             />
-            <div className="row-inline" style={{ marginTop: 8 }}>
+            <div className="row-inline" style={{ marginTop: 8, flexWrap: 'wrap' }}>
               <button
                 className="btn ghost small"
                 type="button"
@@ -267,16 +328,38 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
               >
                 {probing ? '正在拉取…' : '拉取模型'}
               </button>
+              <button className="btn ghost small" type="button" onClick={runTest} disabled={testing}>
+                {testing ? '正在测试…' : '测试连接'}
+              </button>
               {probed?.models.length ? (
                 <span className={probed.via === 'models' ? 'jade small' : 'sub'}>
                   {probed.via === 'models'
-                    ? `${probed.models.length} 个模型 · ${probed.ms ?? 0}ms`
+                    ? `${probed.models.length} 个模型 · ${ms(probed.ms)}`
                     : `${probed.models.length} 个内置模型名（端点没返回列表）`}
                 </span>
-              ) : (
+              ) : null}
+              {!probed?.models.length && !testResult ? (
                 <span className="sub">密钥只写入本机 data/settings.json，不会随工程一起导出。</span>
-              )}
+              ) : null}
             </div>
+            {testResult ? (
+              <div className={`test-line ${testResult.ok ? 'ok' : 'no'}`}>
+                <b>{testResult.ok ? '连通' : '不通'}</b>
+                <span className="who">{testResult.model}</span>
+                <span className="ms">{ms(testResult.ms)}</span>
+                {testResult.ok ? (
+                  <>
+                    <span className="said">回「{testResult.sample}」</span>
+                    <span className="tokens">
+                      输入 {testResult.usage?.input ?? 0} / 输出 {testResult.usage?.output ?? 0}
+                      {testResult.usage?.reasoning ? ` （其中思维链 ${testResult.usage.reasoning}）` : ''}
+                    </span>
+                  </>
+                ) : (
+                  <span className="said">{testResult.error ?? '失败'}</span>
+                )}
+              </div>
+            ) : null}
           </div>
 
           <div className="row3">

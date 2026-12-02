@@ -542,6 +542,33 @@ export interface ProbeResult {
   ms?: number
 }
 
+/** 一次真实调用：拿当前这套配置问一句最短的话，看它到底通不通 */
+export interface TestRequest {
+  baseUrl?: string
+  apiKey?: string
+  provider?: string
+  model?: string
+  temperature?: number
+  reasoning?: ReasoningEffort
+  contextWindow?: number
+  maxTokens?: number
+  vision?: boolean
+}
+
+export interface TestResult {
+  ok: boolean
+  /** 端到端耗时（含往返） */
+  ms?: number
+  /** 实际用的模型 */
+  model?: string
+  /** 模型回的第一句话（截断） */
+  sample?: string
+  /** 这一问消耗的 token */
+  usage?: { input: number; output: number; reasoning?: number }
+  /** 失败原因，直接显示给用户 */
+  error?: string
+}
+
 /** 一个模型在我们这边的能力声明；用户可覆盖 pi-ai 目录里的值 */
 export interface ModelProfile {
   /** 上下文窗口（token） */

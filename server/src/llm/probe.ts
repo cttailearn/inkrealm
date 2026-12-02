@@ -5,7 +5,10 @@
  * 拿不到再回落到 pi-ai 目录里已知的模型清单。
  * 全程短超时——这是设置面板里的一次点击，不该让人等。
  */
-import type { ProbeModel, ProbeRequest, ProbeResult } from '../../../shared/types.ts'
+import type { AssistantMessage, TextContent } from '@earendil-works/pi-ai'
+import { Agent } from '@earendil-works/pi-agent-core'
+import type { ProbeModel, ProbeRequest, ProbeResult, Settings, TestRequest, TestResult } from '../../../shared/types.ts'
+import { makeBackend } from './backend.ts'
 import { modelsOf, presetOf, PROVIDER_PRESETS } from './providers.ts'
 
 const TIMEOUT_MS = 9000
@@ -129,6 +132,90 @@ export async function probeModels(input: ProbeRequest): Promise<ProbeResult> {
 async function catalogModels(providerId: string): Promise<ProbeModel[]> {
   if (!providerId || !PROVIDER_PRESETS.some((p) => p.id === providerId) || providerId === 'openai-compatible') return []
   const ids = await modelsOf(providerId)
-  const preset = presetOf(providerId)
-  return ids.map((id) => ({ id, name: id, ...(preset ? {} : {}) }))
+  return ids.map((id) => ({ id, name: id }))
+}
+
+/**
+ * 真的发一句话过去，看这一整套配置能不能跑通。
+ *
+ * 「拉到模型列表」只证明端点在线；能不能真的生成长文本，要看这里——
+ * 密钥、模型名、推理强度、输出上限、Base URL 全都在这一问里一起验证。
+ * 只问一句「回一个字」，把成本压到最低。
+ */
+export async function testConnection(input: TestRequest, fallback: Settings): Promise<TestResult> {
+  const started = Date.now()
+  const provider = input.provider?.trim() || fallback.provider
+  const modelId = input.model?.trim() || fallback.model
+  const settings: Settings = {
+    ...fallback,
+    provider,
+    model: modelId,
+    baseUrl: (input.baseUrl ?? fallback.baseUrl).trim(),
+    apiKey: (input.apiKey ?? '').trim() || fallback.apiKey,
+    temperature: typeof input.temperature === 'number' ? input.temperature : fallback.temperature,
+    reasoning: input.reasoning ?? fallback.reasoning,
+    contextWindow: typeof input.contextWindow === 'number' ? input.contextWindow : fallback.contextWindow,
+    // 测试只回一个字，上限不必跟着真实编译走，但也别小于 256
+    maxTokens: Math.min(typeof input.maxTokens === 'number' ? input.maxTokens : fallback.maxTokens, 512),
+    vision: typeof input.vision === 'boolean' ? input.vision : fallback.vision,
+  }
+
+  if (!modelId) return { ok: false, model: modelId, error: '还没有填写模型名' }
+  if (settings.provider !== 'inkrealm-local' && !settings.baseUrl && !presetOf(settings.provider)?.baseUrl) {
+    return { ok: false, model: modelId, error: '这个来源需要填写接口地址' }
+  }
+  if (settings.provider !== 'inkrealm-local' && !settings.apiKey && !presetOf(settings.provider)?.hint) {
+    return { ok: false, model: modelId, error: '这个来源需要填写 API 密钥' }
+  }
+
+  try {
+    const backend = await makeBackend(settings)
+    // 用 pi-agent-core 的 Agent 跑一次最短的对话，和真实编译走同一条链路
+    const agent = new Agent({
+      streamFn: backend.streamFn,
+      initialState: { systemPrompt: '你是一个连接测试助手。', model: backend.model, tools: [] },
+    })
+    await agent.prompt('只回复两个字：可用。不要解释。')
+    await agent.waitForIdle()
+
+    const messages = agent.state.messages ?? []
+    const last = [...messages].reverse().find((m) => m.role === 'assistant') as AssistantMessage | undefined
+    const text = (last?.content ?? [])
+      .filter((block): block is TextContent => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+      .trim()
+    const usage = last?.usage
+    const reasoning = (usage as { reasoning?: number } | undefined)?.reasoning
+
+    if (agent.state.errorMessage) {
+      return { ok: false, model: modelId, ms: Date.now() - started, error: agent.state.errorMessage }
+    }
+    if (!text) {
+      return {
+        ok: false,
+        model: modelId,
+        ms: Date.now() - started,
+        error: `模型返回了空内容（stop=${last?.stopReason ?? 'unknown'}）`,
+      }
+    }
+    return {
+      ok: true,
+      model: modelId,
+      ms: Date.now() - started,
+      sample: text.slice(0, 80),
+      usage: {
+        input: usage?.input ?? 0,
+        output: usage?.output ?? 0,
+        ...(typeof reasoning === 'number' && reasoning > 0 ? { reasoning } : {}),
+      },
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      model: modelId,
+      ms: Date.now() - started,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
 }
