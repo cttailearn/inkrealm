@@ -46,8 +46,11 @@ import {
   writeSession,
 } from '../store/projects.ts'
 import { DEFAULT_SETTINGS, getSettings, parseSettingsPatch, publicSettings } from '../llm/settings.ts'
+import { deleteProfile, getProfile, listProfiles, saveProfile } from '../llm/profiles.ts'
+import { probeModels } from '../llm/probe.ts'
+import type { ProbeRequest, ProfileEntry } from '../../../shared/types.ts'
 import { isAgentKey, listPrompts, resetPrompts, savePrompt } from '../agents/prompts-store.ts'
-import { PROVIDER_PRESETS, modelsOf } from '../llm/providers.ts'
+import { PROVIDER_PRESETS, modelsOf, presetOf } from '../llm/providers.ts'
 import { exists } from '../util/fsx.ts'
 import { newId, nowIso, truncate } from '../util/misc.ts'
 
@@ -96,11 +99,60 @@ api.get('/providers', async (c) => {
           (s.provider === p.id && Boolean(s.apiKey)),
         hint: p.hint,
         defaultModel,
+        ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
         models: (ids.length ? ids : []).slice(0, 60).map((id) => ({ id, name: id })),
       }
     }),
   )
   return c.json({ providers: list, defaults: DEFAULT_SETTINGS })
+})
+
+/* ─────────────────────── 模型拉取与能力画像 ─────────────────────── */
+
+/** 填好 URL 与 Key 之后，问这个端点到底有哪些模型。 */
+api.post('/models/probe', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Partial<ProbeRequest>
+  const s = getSettings()
+  const provider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : s.provider
+  // 地址留空就退回这个来源的官方地址——内置来源本来就知道自己该问谁
+  const typedBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : ''
+  const baseUrl = typedBase || (provider === s.provider ? s.baseUrl.trim() : '') || presetOf(provider)?.baseUrl || ''
+  // 密钥留空表示「用已保存的那个」——避免为了拉个列表还得重新粘贴一遍
+  const typed = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+  const apiKey = typed || (provider === s.provider ? s.apiKey : '') || (presetOf(provider)?.hint ? (process.env[presetOf(provider)!.hint] ?? '') : '')
+  const result = await probeModels({ baseUrl, apiKey, provider })
+  return c.json(result)
+})
+
+/** 单个模型的能力：上下文、输出上限、多模态、推理强度。 */
+api.get('/models/profile', (c) => {
+  const provider = c.req.query('provider') ?? ''
+  const model = c.req.query('model') ?? ''
+  if (!provider || !model) return c.json({ error: '需要 provider 与 model' }, 400)
+  return c.json({ profile: getProfile(provider, model), profiles: listProfiles() })
+})
+
+api.post('/models/profile', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Partial<ProfileEntry>
+  if (typeof body.provider !== 'string' || !body.provider.trim()) return c.json({ error: '需要 provider' }, 400)
+  if (typeof body.model !== 'string' || !body.model.trim()) return c.json({ error: '需要 model' }, 400)
+  const profile = saveProfile({
+    provider: body.provider.trim(),
+    model: body.model.trim(),
+    ...(typeof body.contextWindow === 'number' ? { contextWindow: body.contextWindow } : {}),
+    ...(typeof body.maxTokens === 'number' ? { maxTokens: body.maxTokens } : {}),
+    ...(typeof body.vision === 'boolean' ? { vision: body.vision } : {}),
+    ...(typeof body.reasoning === 'boolean' ? { reasoning: body.reasoning } : {}),
+    ...(typeof body.effort === 'string' ? { effort: body.effort } : {}),
+  })
+  return c.json({ profile, profiles: listProfiles() })
+})
+
+api.delete('/models/profile', (c) => {
+  const provider = c.req.query('provider') ?? ''
+  const model = c.req.query('model') ?? ''
+  if (!provider || !model) return c.json({ error: '需要 provider 与 model' }, 400)
+  return c.json({ removed: deleteProfile(provider, model), profiles: listProfiles() })
 })
 
 /* ─────────────────────────── 智能体提示词 ─────────────────────────── */

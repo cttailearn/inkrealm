@@ -1,9 +1,10 @@
 import path from 'node:path'
-import type { Settings } from '../../../shared/types.ts'
-import { DATA_DIR, readJson, writeJson } from '../util/fsx.ts'
+import type { ModelProfile, ReasoningEffort, Settings } from '../../../shared/types.ts'
+import { DATA_DIR, readJson, readJsonOr, writeJson } from '../util/fsx.ts'
 import { presetOf, PROVIDER_PRESETS } from './providers.ts'
 
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json')
+const PROFILE_FILE = path.join(DATA_DIR, 'profiles.json')
 
 export const DEFAULT_SETTINGS: Settings = {
   provider: 'inkrealm-local',
@@ -20,6 +21,9 @@ export const DEFAULT_SETTINGS: Settings = {
   timeoutSec: 240,
   maxTokens: 32768,
   maxTurns: 240,
+  reasoning: 'off',
+  contextWindow: 0,
+  vision: false,
 }
 
 export const SETTINGS_BOUNDS = {
@@ -30,6 +34,8 @@ export const SETTINGS_BOUNDS = {
   timeoutSec: [30, 1800] as [number, number],
   maxTokens: [512, 200_000] as [number, number],
   maxTurns: [10, 5000] as [number, number],
+  /** 0 = 沿用目录里的值 */
+  contextWindow: [0, 4_000_000] as [number, number],
 }
 
 /** 夹到区间里；不是有限数就回落默认值。 */
@@ -38,6 +44,12 @@ function clampInt(value: unknown, key: keyof typeof SETTINGS_BOUNDS, fallback: n
   const n = Math.round(Number(value))
   if (!Number.isFinite(n)) return fallback
   return Math.max(min, Math.min(max, n))
+}
+
+const REASONING_KEYS: ReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+export function normalizeEffort(value: unknown): ReasoningEffort {
+  return REASONING_KEYS.includes(value as ReasoningEffort) ? (value as ReasoningEffort) : 'off'
 }
 
 export function getSettings(): Settings {
@@ -52,6 +64,9 @@ export function getSettings(): Settings {
   merged.timeoutSec = clampInt(merged.timeoutSec, 'timeoutSec', DEFAULT_SETTINGS.timeoutSec)
   merged.maxTokens = clampInt(merged.maxTokens, 'maxTokens', DEFAULT_SETTINGS.maxTokens)
   merged.maxTurns = clampInt(merged.maxTurns, 'maxTurns', DEFAULT_SETTINGS.maxTurns)
+  merged.contextWindow = clampInt(merged.contextWindow, 'contextWindow', DEFAULT_SETTINGS.contextWindow)
+  merged.reasoning = normalizeEffort(merged.reasoning)
+  merged.vision = Boolean(merged.vision)
   return merged
 }
 
@@ -64,6 +79,9 @@ export function saveSettings(patch: Partial<Settings>): Settings {
   next.timeoutSec = clampInt(next.timeoutSec, 'timeoutSec', DEFAULT_SETTINGS.timeoutSec)
   next.maxTokens = clampInt(next.maxTokens, 'maxTokens', DEFAULT_SETTINGS.maxTokens)
   next.maxTurns = clampInt(next.maxTurns, 'maxTurns', DEFAULT_SETTINGS.maxTurns)
+  next.contextWindow = clampInt(next.contextWindow, 'contextWindow', DEFAULT_SETTINGS.contextWindow)
+  next.reasoning = normalizeEffort(next.reasoning)
+  next.vision = Boolean(next.vision)
   writeJson(SETTINGS_FILE, next)
   return next
 }
@@ -79,7 +97,19 @@ export function parseSettingsPatch(patch: Partial<Settings>): Settings {
   if (patch.lang === 'zh-CN' || patch.lang === 'en') clean.lang = patch.lang
   if (patch.speed === 'fast' || patch.speed === 'full') clean.speed = patch.speed
   if (patch.verbosity === 'brief' || patch.verbosity === 'normal' || patch.verbosity === 'rich') clean.verbosity = patch.verbosity
-  for (const key of ['chaptersPerBatch', 'scenesPerBatch', 'levelConcurrency', 'timeoutSec', 'maxTokens', 'maxTurns'] as const) {
+  if (typeof patch.reasoning === 'string' && (REASONING_KEYS as string[]).includes(patch.reasoning)) {
+    clean.reasoning = patch.reasoning as ReasoningEffort
+  }
+  if (typeof patch.vision === 'boolean') clean.vision = patch.vision
+  for (const key of [
+    'chaptersPerBatch',
+    'scenesPerBatch',
+    'levelConcurrency',
+    'timeoutSec',
+    'maxTokens',
+    'maxTurns',
+    'contextWindow',
+  ] as const) {
     const value = patch[key]
     if (typeof value === 'number' && Number.isFinite(value)) clean[key] = clampInt(value, key, DEFAULT_SETTINGS[key])
   }

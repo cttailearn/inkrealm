@@ -3,17 +3,19 @@
  *
  * - provider = inkrealm-local：走本地生成引擎（零成本、可离线、可端到端验证）
  * - 其它 provider：走 pi-ai 的真实适配器；用户填的 Key / 温度 / baseUrl 逐层覆盖
+ * - 模型能力（上下文、输出上限、多模态、推理强度）来自 profile：手填优先，其次目录，最后默认
  */
 
 import { createProvider } from '@earendil-works/pi-ai'
-import type { Api, Model, SimpleStreamOptions } from '@earendil-works/pi-ai'
+import type { Api, Model, SimpleStreamOptions, ThinkingLevel } from '@earendil-works/pi-ai'
 import type { Provider } from '@earendil-works/pi-ai'
 import { stream as ocStream, streamSimple as ocStreamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { LOCAL_MODEL, LOCAL_MODEL_ID, LOCAL_PROVIDER_ID, localStreamFn } from './local/provider.ts'
+import { resolveProfile } from './profiles.ts'
 import { getRegistry, loadProvider, presetOf } from './providers.ts'
 import { resolveApiKey } from './settings.ts'
-import type { Settings } from '../../../shared/types.ts'
+import type { ModelProfile, Settings } from '../../../shared/types.ts'
 
 export interface Backend {
   local: boolean
@@ -22,15 +24,21 @@ export interface Backend {
   model: Model<Api>
   streamFn: StreamFn
   label: string
+  profile: ModelProfile
 }
 
 export class BackendError extends Error {}
 
-/** 自定义 OpenAI 兼容端点的 provider 缓存（同一 baseUrl+model 只建一次） */
+/** 自定义 OpenAI 兼容端点的 provider 缓存（同一 baseUrl+model+能力 只建一次） */
 const customCache = new Map<string, { provider: Provider<Api>; model: Model<Api> }>()
 
-function makeCustom(baseUrl: string, modelId: string, label: string, maxTokens: number): { provider: Provider<Api>; model: Model<Api> } {
-  const key = `${baseUrl}::${modelId}::${maxTokens}`
+function makeCustom(
+  baseUrl: string,
+  modelId: string,
+  label: string,
+  profile: ModelProfile,
+): { provider: Provider<Api>; model: Model<Api> } {
+  const key = `${baseUrl}::${modelId}::${profile.contextWindow}::${profile.maxTokens}::${profile.vision}::${profile.reasoning}`
   const hit = customCache.get(key)
   if (hit) return hit
   const id = `custom-${Buffer.from(key).toString('base64url').slice(-12)}`
@@ -40,11 +48,19 @@ function makeCustom(baseUrl: string, modelId: string, label: string, maxTokens: 
     api: 'openai-completions',
     provider: id,
     baseUrl,
-    input: ['text'],
+    input: profile.vision ? ['text', 'image'] : ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: false,
-    contextWindow: 128_000,
-    maxTokens,
+    reasoning: profile.reasoning,
+    contextWindow: profile.contextWindow,
+    maxTokens: profile.maxTokens,
+    // 自定义端点多半不认 developer 角色与 store；推理强度默认放行——
+    // 目录探测靠不住，用户填了强度就是想发出去。
+    compat: {
+      supportsDeveloperRole: false,
+      supportsStore: false,
+      supportsReasoningEffort: true,
+      maxTokensField: 'max_tokens',
+    },
   } as unknown as Model<Api>
 
   const provider = createProvider({
@@ -81,6 +97,7 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
       model: LOCAL_MODEL,
       streamFn: localStreamFn,
       label: 'InkRealm 本地演绎引擎',
+      profile: { contextWindow: 128_000, maxTokens: 32_768, vision: false, reasoning: false, effort: 'off' },
     }
   }
 
@@ -94,16 +111,17 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
     const baseUrl = (settings.baseUrl || '').trim()
     if (!baseUrl) throw new BackendError('自定义端点需要填写 Base URL')
     const modelId = (settings.model || '').trim() || 'gpt-4o-mini'
-    const { provider, model } = makeCustom(baseUrl, modelId, preset?.label ?? '自定义端点', settings.maxTokens)
+    const profile = resolveProfile(settings, settings.provider, modelId)
+    const { provider, model } = makeCustom(baseUrl, modelId, preset?.label ?? '自定义端点', profile)
     models.setProvider(provider)
-    if (!baseUrl && !apiKey) throw new BackendError('自定义端点需要 API Key')
     return {
       local: false,
       providerId: 'openai-compatible',
       modelId,
       model,
-      streamFn: realStreamFn(models.streamSimple.bind(models), model, apiKey, temperature),
+      streamFn: realStreamFn(models.streamSimple.bind(models), model, apiKey, temperature, profile.effort),
       label: `${preset?.label ?? '自定义端点'} · ${modelId}`,
+      profile,
     }
   }
 
@@ -121,11 +139,21 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
     )
   }
 
-  // 允许用自定义 baseUrl 覆盖（代理 / 私有网关）；输出上限以设置面板为准
+  const profile = resolveProfile(settings, settings.provider, settings.model, {
+    contextWindow: found.contextWindow,
+    maxTokens: found.maxTokens,
+    reasoning: found.reasoning,
+    input: found.input as string[],
+  })
+
+  // 允许用自定义 baseUrl 覆盖（代理 / 私有网关）；能力以 profile 为准
   const patched: Model<Api> = {
     ...found,
     ...(settings.baseUrl ? { baseUrl: settings.baseUrl.trim() } : {}),
-    ...(settings.maxTokens ? { maxTokens: settings.maxTokens } : {}),
+    input: profile.vision ? (['text', 'image'] as Model<Api>['input']) : (['text'] as Model<Api>['input']),
+    contextWindow: profile.contextWindow,
+    maxTokens: profile.maxTokens,
+    reasoning: profile.reasoning,
   } as Model<Api>
   const model = patched
 
@@ -134,8 +162,9 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
     providerId: settings.provider,
     modelId: settings.model,
     model,
-    streamFn: realStreamFn(models.streamSimple.bind(models), model, apiKey, temperature),
+    streamFn: realStreamFn(models.streamSimple.bind(models), model, apiKey, temperature, profile.effort),
     label: `${preset?.label ?? settings.provider} · ${settings.model}`,
+    profile,
   }
 }
 
@@ -145,19 +174,25 @@ function clampTemp(v: number | undefined): number {
 }
 
 /**
- * 真实模型 StreamFn：每次请求把 Key / 温度显式传下去，不做全局状态共享。
+ * 真实模型 StreamFn：每次请求把 Key / 温度 / 推理强度显式传下去，不做全局状态共享。
+ *
+ * 推理强度只在模型声明 reasoning 时才发（关掉时绝不带，免得端点 400）。
+ * pi-ai 会把 'off' 之外的等级 clamp 到这个模型支持的范围内。
  */
 function realStreamFn(
   streamSimple: (model: Model<Api>, context: never, options?: SimpleStreamOptions) => unknown,
   model: Model<Api>,
   apiKey: string,
   temperature: number,
+  effort: string,
 ): StreamFn {
+  const reasoning = effort && effort !== 'off' && model.reasoning ? (effort as ThinkingLevel) : undefined
   return (_model, context, options) => {
     const merged = {
       ...(options ?? {}),
       temperature,
       ...(apiKey ? { apiKey } : {}),
+      ...(reasoning ? { reasoning } : {}),
     } as SimpleStreamOptions
     return (streamSimple as unknown as StreamFn)(model, context, merged)
   }

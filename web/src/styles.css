@@ -1892,3 +1892,13 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   .prompt-list { flex-direction: row; max-height: none; overflow-x: auto; }
   .prompt-item { min-width: 150px; }
 }
+
+/* 设置 · 模型能力：可点的开关 chip */
+.chip.toggle { cursor: pointer; font-size: 12.2px; padding: 6px 12px; color: var(--muted); background: transparent; }
+.chip.toggle:hover:not(:disabled) { border-color: rgba(211, 168, 106, 0.42); color: var(--ink); }
+.chip.toggle.on {
+  color: var(--jade);
+  border-color: rgba(121, 168, 154, 0.5);
+  background: rgba(121, 168, 154, 0.1);
+}
+.chip.toggle:disabled { cursor: not-allowed; opacity: 0.5; }

@@ -500,6 +500,68 @@ export interface ModelChoice {
   model: string
 }
 
+/** 推理强度。off 表示不请求思维链；xhigh / max 只有模型声明支持时才发得出去。 */
+export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export const REASONING_LEVELS: ReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+export const REASONING_LABELS: Record<ReasoningEffort, string> = {
+  off: '关闭',
+  minimal: '最低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+}
+
+/** 一次探测：填好 URL 与 Key 之后，问这个端点有哪些模型 */
+export interface ProbeRequest {
+  baseUrl: string
+  apiKey?: string
+  provider?: string
+}
+
+export interface ProbeModel {
+  id: string
+  name: string
+  /** 端点自己报的上下文长度（有的端点不报） */
+  contextWindow?: number
+}
+
+export interface ProbeResult {
+  ok: boolean
+  /** 走的是哪个接口：/models 或目录 */
+  via: 'models' | 'catalog'
+  models: ProbeModel[]
+  /** 端点返回的原始条数（去重前） */
+  raw?: number
+  /** 失败时的可读原因 */
+  error?: string
+  /** 探测耗时 */
+  ms?: number
+}
+
+/** 一个模型在我们这边的能力声明；用户可覆盖 pi-ai 目录里的值 */
+export interface ModelProfile {
+  /** 上下文窗口（token） */
+  contextWindow: number
+  /** 单次最大输出（token） */
+  maxTokens: number
+  /** 是否支持图像输入 */
+  vision: boolean
+  /** 是否推理型（会吐思维链） */
+  reasoning: boolean
+  /** 这个模型用多强的推理 */
+  effort: ReasoningEffort
+}
+
+export interface ProfileEntry extends ModelProfile {
+  provider: string
+  model: string
+  updatedAt: string
+}
+
 export interface Settings {
   provider: string
   model: string
@@ -523,6 +585,12 @@ export interface Settings {
   maxTokens: number
   /** 一局最多走多少回合（10–5000） */
   maxTurns: number
+  /** 推理强度；off = 不请求思维链 */
+  reasoning: ReasoningEffort
+  /** 上下文窗口（token）。0 表示沿用目录里的值 */
+  contextWindow: number
+  /** 是否支持图像输入；用户可覆盖目录里的判定 */
+  vision: boolean
 }
 
 /** 设置面板里一个智能体的提示词条目 */
@@ -549,6 +617,8 @@ export interface ProviderInfo {
   /** 目录里推荐的默认模型 */
   defaultModel?: string
   models: { id: string; name: string; contextWindow?: number }[]
+  /** 这个来源的官方 baseUrl；自定义端点为空 */
+  baseUrl?: string
 }
 
 /* ─────────────────────────── SSE 事件 ─────────────────────────── */

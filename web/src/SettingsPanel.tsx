@@ -1,6 +1,7 @@
-import { useState } from 'react'
-import type { ProviderInfo, Settings } from '../../shared/types.ts'
-import { postJson } from './api.ts'
+import { useEffect, useState } from 'react'
+import type { ProfileEntry, ProbeResult, ProviderInfo, ReasoningEffort, Settings } from '../../shared/types.ts'
+import { REASONING_LABELS, REASONING_LEVELS } from '../../shared/types.ts'
+import { getJson, postJson } from './api.ts'
 import type { SettingsPayload } from './kinds.ts'
 import PromptsPanel from './PromptsPanel.tsx'
 import { Modal } from './ui.tsx'
@@ -15,7 +16,7 @@ interface Props {
 type Tab = 'model' | 'compile' | 'prompts'
 
 const TABS: { key: Tab; label: string; hint: string }[] = [
-  { key: 'model', label: '模型', hint: '接哪家的模型、密钥、温度' },
+  { key: 'model', label: '模型', hint: '接哪家的模型、密钥、能力与推理强度' },
   { key: 'compile', label: '编译与游玩', hint: '分批粒度、超时、一局多少回合' },
   { key: 'prompts', label: '智能体提示词', hint: '九个角色各自怎么想事' },
 ]
@@ -34,12 +35,39 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
   const [timeoutSec, setTimeoutSec] = useState(s.timeoutSec)
   const [maxTokens, setMaxTokens] = useState(s.maxTokens)
   const [maxTurns, setMaxTurns] = useState(s.maxTurns)
+  const [reasoning, setReasoning] = useState<ReasoningEffort>(s.reasoning)
+  const [contextWindow, setContextWindow] = useState(s.contextWindow)
+  const [vision, setVision] = useState(s.vision)
+  const [probed, setProbed] = useState<ProbeResult | null>(null)
+  const [probing, setProbing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
 
   const current = providers.find((p) => p.id === provider)
   const isLocal = Boolean(current?.local)
+  const choices = probed?.models?.length ? probed.models.map((m) => m.id) : (current?.models ?? []).map((m) => m.id)
+
+  // 换模型 / 换来源时把这个模型已经存过的能力画像读回来，省得每次重填
+  useEffect(() => {
+    if (isLocal || !model.trim()) return
+    let alive = true
+    getJson<{ profile: ProfileEntry | null }>(
+      `/api/models/profile?provider=${encodeURIComponent(provider)}&model=${encodeURIComponent(model.trim())}`,
+    )
+      .then((res) => {
+        if (!alive || !res.profile) return
+        setContextWindow(res.profile.contextWindow)
+        setMaxTokens(res.profile.maxTokens)
+        setVision(res.profile.vision)
+        setReasoning(res.profile.effort)
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+    // 只在来源或模型名变化时回读，改别的字段不该触发
+  }, [provider, model, isLocal])
 
   function chooseProvider(id: string) {
     setProvider(id)
@@ -47,6 +75,36 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
     if (id === 'inkrealm-local') setModel('inkrealm-storyteller')
     else if (next?.defaultModel) setModel(next.defaultModel)
     else setModel('')
+    // 换来源意味着换端点：清掉上一次拉取的结果，别让旧列表误导人
+    setProbed(null)
+    setBaseUrl(next?.baseUrl ?? '')
+  }
+
+  async function pullModels() {
+    setProbing(true)
+    setError('')
+    try {
+      const res = await postJson<ProbeResult>('/api/models/probe', {
+        baseUrl,
+        provider,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      })
+      setProbed(res)
+      if (res.ok && res.models.length) {
+        if (!model || !res.models.some((m) => m.id === model)) setModel(res.models[0]!.id)
+        setNote(
+          res.via === 'models'
+            ? `拉到 ${res.models.length} 个模型（${res.ms ?? 0}ms）。`
+            : res.error ?? `目录里有 ${res.models.length} 个模型名。`,
+        )
+      } else {
+        setError(res.error ?? '没拉到模型')
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setProbing(false)
+    }
   }
 
   async function save() {
@@ -65,10 +123,25 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
         timeoutSec,
         maxTokens,
         maxTurns,
+        reasoning,
+        contextWindow,
+        vision,
       }
       if (apiKey.trim()) patch.apiKey = apiKey.trim()
       const next = await postJson<SettingsPayload>('/api/settings', patch)
       onSaved(next)
+      // 模型画像单独存：它描述的是「这个模型能干什么」，而不是「这次用哪些参数」
+      if (!isLocal && model.trim()) {
+        await postJson('/api/models/profile', {
+          provider,
+          model: model.trim(),
+          contextWindow,
+          maxTokens,
+          vision,
+          reasoning: reasoning !== 'off',
+          effort: reasoning,
+        }).catch(() => undefined)
+      }
       setApiKey('')
       setNote('已保存。下一次编译按新参数走。')
     } catch (err) {
@@ -148,15 +221,15 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
                 list={isLocal ? undefined : 'inkrealm-models'}
                 disabled={isLocal}
               />
-              {!isLocal && current?.models.length ? (
+              {!isLocal && choices.length ? (
                 <>
                   <datalist id="inkrealm-models">
-                    {current.models.map((m) => (
-                      <option key={m.id} value={m.id} />
+                    {choices.map((id) => (
+                      <option key={id} value={id} />
                     ))}
                   </datalist>
                   <span className="sub">
-                    目录里有 {current.models.length} 个模型可选，输入框支持下拉提示；也可以手填任意模型名。
+                    {probed?.models?.length ? '拉取到' : '目录里有'} {choices.length} 个模型可选，输入框支持下拉提示；也可以手填任意模型名。
                   </span>
                 </>
               ) : null}
@@ -167,8 +240,11 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
                 className="input"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="留空使用官方地址"
+                placeholder={current?.baseUrl ? `留空使用 ${current.baseUrl}` : 'https://…/v1'}
               />
+              <span className="sub">
+                填好后点下面的「拉取模型」，就能看到这个端点真正提供哪些模型。
+              </span>
             </div>
           </div>
 
@@ -182,7 +258,90 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
               placeholder={isLocal ? '本地引擎不需要密钥' : payload.hasKey ? '已保存，留空则保持不变' : '粘贴你的密钥'}
               disabled={isLocal}
             />
-            <span className="sub">密钥只写入本机 data/settings.json，不会随工程一起导出。</span>
+            <div className="row-inline" style={{ marginTop: 8 }}>
+              <button
+                className="btn ghost small"
+                type="button"
+                onClick={pullModels}
+                disabled={probing || isLocal || (!baseUrl.trim() && !current?.baseUrl)}
+              >
+                {probing ? '正在拉取…' : '拉取模型'}
+              </button>
+              {probed?.models.length ? (
+                <span className={probed.via === 'models' ? 'jade small' : 'sub'}>
+                  {probed.via === 'models'
+                    ? `${probed.models.length} 个模型 · ${probed.ms ?? 0}ms`
+                    : `${probed.models.length} 个内置模型名（端点没返回列表）`}
+                </span>
+              ) : (
+                <span className="sub">密钥只写入本机 data/settings.json，不会随工程一起导出。</span>
+              )}
+            </div>
+          </div>
+
+          <div className="row3">
+            <div className="field">
+              <label>推理强度</label>
+              <select
+                className="select"
+                value={reasoning}
+                onChange={(e) => setReasoning(e.target.value as ReasoningEffort)}
+                disabled={isLocal}
+              >
+                {REASONING_LEVELS.map((lv) => (
+                  <option key={lv} value={lv}>
+                    {REASONING_LABELS[lv]}
+                    {lv === 'off' ? '（不请求思维链）' : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="sub">推理型模型按这个强度思考；非推理模型会自动忽略。</span>
+            </div>
+            <div className="field">
+              <label>上下文窗口 · {contextWindow > 0 ? `${contextWindow.toLocaleString()} token` : '用目录默认'}</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={4000000}
+                step={1000}
+                value={contextWindow}
+                onChange={(e) => setContextWindow(Number(e.target.value))}
+                disabled={isLocal}
+              />
+              <span className="sub">填 0 表示沿用模型目录里的值；编译时长书要靠它决定塞几章。</span>
+            </div>
+            <div className="field">
+              <label>单次输出上限 · {maxTokens.toLocaleString()} token</label>
+              <input
+                className="input"
+                type="number"
+                min={512}
+                max={200000}
+                step={1024}
+                value={maxTokens}
+                onChange={(e) => setMaxTokens(Number(e.target.value))}
+                disabled={isLocal}
+              />
+              <span className="sub">推理型模型要留够余量——思维链也吃这一份预算。</span>
+            </div>
+          </div>
+
+          <div className="field">
+            <label>输入模态</label>
+            <div className="row-inline">
+              <button
+                type="button"
+                className={`chip toggle${vision ? ' on' : ''}`}
+                onClick={() => setVision(!vision)}
+                disabled={isLocal}
+              >
+                {vision ? '✓ ' : ''}支持图像输入（多模态）
+              </button>
+              <span className="sub">
+                打开后这一模型会被当作多模态模型；本产品目前只送文字，留着以备图片附件。
+              </span>
+            </div>
           </div>
 
           <div className="field">
@@ -257,19 +416,6 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
               <span className="sub">一个智能体这么久没响应就当它挂住了。</span>
             </div>
             <div className="field">
-              <label>输出上限 · {maxTokens} token</label>
-              <input
-                className="input"
-                type="number"
-                min={512}
-                max={200000}
-                step={1024}
-                value={maxTokens}
-                onChange={(e) => setMaxTokens(Number(e.target.value))}
-              />
-              <span className="sub">推理型模型要留够余量，思维链也吃这一份。</span>
-            </div>
-            <div className="field">
               <label>一局回合上限 · {maxTurns}</label>
               <input
                 className="input"
@@ -285,8 +431,8 @@ export default function SettingsPanel({ payload, providers, onClose, onSaved }: 
           </div>
 
           <div className="note-block">
-            编译参数只在你点「编译」时读取一次，改完不用重启服务。超时与输出上限同时作用于所有智能体；
-            分批粒度只影响关卡设计那一步，长书用默认值就够稳。
+            编译参数只在你点「编译」时读取一次，改完不用重启服务。超时作用在所有智能体；
+            输出上限与推理强度在「模型」页设置；分批粒度只影响关卡设计那一步，长书用默认值就够稳。
           </div>
         </>
       ) : null}
