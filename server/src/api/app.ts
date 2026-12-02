@@ -21,6 +21,7 @@ import type {
   TurnResponse,
 } from '../../../shared/types.ts'
 import { runCompile, extendCompile } from '../pipeline/compile.ts'
+import { classifyFailure } from '../pipeline/failure.ts'
 import { splitNovel } from '../pipeline/chapters.ts'
 import { PlayError, playTurn } from '../game/play.ts'
 import { branchChoices, initState } from '../game/engine.ts'
@@ -339,7 +340,7 @@ api.get('/projects/:id/compile', async (c) => {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
       writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
-      emit({ type: 'error', message })
+      emit({ type: 'error', message, advice: classifyFailure(message, settings) })
     } finally {
       activeCompiles.delete(id)
     }
@@ -390,7 +391,7 @@ api.get('/projects/:id/extend', async (c) => {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
       writeMeta({ ...fresh, status: 'ready', error: undefined, updatedAt: nowIso() })
-      emit({ type: 'error', message })
+      emit({ type: 'error', message, advice: classifyFailure(message, settings) })
     } finally {
       activeCompiles.delete(id)
     }

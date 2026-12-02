@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { CompileEvent, CompileLogEntry, CompileState, CompileStep, ProjectMeta } from '../../shared/types.ts'
+import type {
+  CompileEvent,
+  CompileLogEntry,
+  CompileState,
+  CompileStep,
+  FailureAdvice,
+  ProjectMeta,
+} from '../../shared/types.ts'
 import { AGENT_NAMES, STEP_LABELS } from '../../shared/types.ts'
-import { getJson, sseStream } from './api.ts'
+import { getJson, postJson, sseStream } from './api.ts'
 
 export type CompileMode = 'compile' | 'extend'
 
@@ -60,6 +67,10 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
   const [artifact, setArtifact] = useState<{ name: string; preview: string } | null>(null)
   const [done, setDone] = useState<ProjectMeta | null>(null)
   const [error, setError] = useState('')
+  /** 失败原因分类与可操作建议 */
+  const [advice, setAdvice] = useState<FailureAdvice | null>(null)
+  /** 这次编译复用了上次的哪些步骤 */
+  const [resumed, setResumed] = useState<string[]>([])
   const [attempt, setAttempt] = useState(0)
   const [elapsed, setElapsed] = useState(0)
   /** null = 还在等目录；否则是这次要编到第几章 */
@@ -111,6 +122,8 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
     setState(null)
     setDone(null)
     setError('')
+    setAdvice(null)
+    setResumed([])
     setArtifact(null)
     startedAt.current = Date.now()
     onStage?.('running')
@@ -133,6 +146,7 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
           if (ev.type === 'state') setState(ev.state)
           else if (ev.type === 'log') setLogs((prev) => [...prev, ev.entry])
           else if (ev.type === 'artifact') setArtifact({ name: ev.name, preview: ev.preview })
+          else if (ev.type === 'resume') setResumed(ev.reused)
           else if (ev.type === 'done') {
             setDone(ev.meta)
             setMeta(ev.meta)
@@ -140,6 +154,7 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
             onChanged()
           } else if (ev.type === 'error') {
             setError(ev.message)
+            setAdvice(ev.advice ?? null)
             onStage?.('error')
             onChanged()
           }
@@ -195,7 +210,7 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
   }
 
   return (
-    <div className="page" style={{ maxWidth: 1160 }}>
+    <div className="page" style={{ maxWidth: picking ? 1240 : 1160 }}>
       <div className="compile-head">
         <div className="seal" style={{ width: 46, height: 46, fontSize: 24 }}>
           {(meta?.glyph ?? title).slice(0, 1)}
@@ -253,6 +268,12 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
             {running ? <span className="gold">· {running.label}进行中</span> : null}
             {!done && !error ? <span>· 每一步都是一次真实的智能体调用</span> : null}
           </div>
+
+          {resumed.length ? (
+            <div className="resume-line">
+              接着上次的断点继续：{resumed.map((k) => STEP_LABELS[k] ?? k).join('、')} 直接复用，没有重跑
+            </div>
+          ) : null}
 
           <div className="compile-grid">
             <div className="card steps">
@@ -329,31 +350,30 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
           ) : null}
 
           {error && !done ? (
-            <div className="card" style={{ marginTop: 18, padding: 18 }}>
-              <div style={{ fontSize: 13.5, marginBottom: 10 }}>
-                编译停在了「{failed?.label ?? '未知步骤'}」。可以重试——已经写下的中间产物不会丢失。
-              </div>
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button
-                  className="btn primary"
-                  onClick={() => {
+            <FailurePanel
+              message={error}
+              advice={advice}
+              failedLabel={failed?.label ?? '未知步骤'}
+              onRetry={() => {
+                started.current = false
+                setAttempt((n) => n + 1)
+              }}
+              onChangeScope={() => {
+                started.current = false
+                setPicking(true)
+              }}
+              onRaiseTokens={(n) => {
+                void (async () => {
+                  try {
+                    await postJson('/api/settings', { maxTokens: n })
                     started.current = false
-                    setAttempt((n) => n + 1)
-                  }}
-                >
-                  重试这一步
-                </button>
-                <button
-                  className="btn ghost"
-                  onClick={() => {
-                    started.current = false
-                    setPicking(true)
-                  }}
-                >
-                  改一下范围
-                </button>
-              </div>
-            </div>
+                    setAttempt((a) => a + 1)
+                  } catch {
+                    /* 保存失败就让用户自己去设置里改 */
+                  }
+                })()
+              }}
+            />
           ) : null}
         </>
       ) : null}
@@ -383,73 +403,184 @@ function SlicePicker({
 }) {
   const from = mode === 'extend' ? (outline?.done ?? 0) : 0
   const rest = Math.max(0, total - from)
-  const stage = limit - from
+  const stage = Math.max(0, limit - from)
   const presets = [Math.min(total, from + 12), Math.min(total, from + 30), Math.min(total, from + 60), total]
     .filter((n, i, arr) => n > from && arr.indexOf(n) === i)
   const allAtOnce = from + stage >= total
+  const estChars = Math.round((chars / Math.max(1, rest)) * stage)
+
+  /* 右侧：这次会编进来的章节目录。全书太长时只显示前 60 条，免得一屏塞几千行。 */
+  const picked = (outline?.chapters ?? []).slice(from, limit)
+  const shown = picked.slice(0, 60)
+  const hidden = picked.length - shown.length
+  const avgChars = picked.length ? Math.round(picked.reduce((n, c) => n + c.chars, 0) / picked.length) : 0
 
   return (
-    <div className="card slice-card">
-      <div className="eyebrow">{mode === 'extend' ? '继续往下编' : '这次编到哪里'}</div>
-      <h2>
-        {mode === 'extend'
-          ? `已经编到第 ${from} 章，全书 ${total} 章`
-          : `全书 ${total} 章，可以先编一段`}
-      </h2>
-      <p className="faint">
-        编译只做一次，做完就落盘。这次没编到的章节，之后可以在书架或游玩页点「续编后续章节」接上——
-        <b>续编只追加新的场景，已经读过的正文与选项一个字都不会改</b>。
-      </p>
+    <div className="slice-layout">
+      <div className="card slice-card">
+        <div className="eyebrow">{mode === 'extend' ? '继续往下编' : '这次编到哪里'}</div>
+        <h2>
+          {mode === 'extend'
+            ? `已经编到第 ${from} 章，全书 ${total} 章`
+            : `全书 ${total} 章，可以先编一段`}
+        </h2>
+        <p className="faint">
+          编译只做一次，做完就落盘。这次没编到的章节，之后可以在书架或游玩页点「续编后续章节」接上——
+          <b>续编只追加新的场景，已经读过的正文与选项一个字都不会改</b>。
+        </p>
 
-      <div className="slice-presets">
-        {presets.map((n) => (
-          <button
-            key={n}
-            className={`slice-preset ${n === limit ? 'on' : ''}`}
-            onClick={() => onChange(n)}
-          >
-            <b>{n >= total ? '全部' : `前 ${n} 章`}</b>
-            <span>{n >= total ? `${total} 章` : `${n - from} 章`}</span>
-          </button>
-        ))}
-      </div>
+        <div className="slice-presets">
+          {presets.map((n) => (
+            <button
+              key={n}
+              className={`slice-preset ${n === limit ? 'on' : ''}`}
+              onClick={() => onChange(n)}
+            >
+              <b>{n >= total ? '全部' : `前 ${n} 章`}</b>
+              <span>{n >= total ? `${total} 章` : `${n - from} 章`}</span>
+            </button>
+          ))}
+        </div>
 
-      <div className="slice-custom">
-        <span className="faint">编到第</span>
-        <input
-          className="input tiny"
-          type="number"
-          min={from + 1}
-          max={total}
-          value={limit}
-          onChange={(e) => {
-            const n = Number.parseInt(e.target.value, 10)
-            if (Number.isFinite(n)) onChange(Math.min(total, Math.max(from + 1, n)))
-          }}
-        />
-        <span className="faint">章</span>
-        <span style={{ flex: 1 }} />
-        <span className="faint">
-          本次 {stage} 章 · 约 {Math.round((chars / Math.max(1, rest)) * stage).toLocaleString()} 字
-        </span>
-      </div>
-
-      <div className="slice-foot">
-        {allAtOnce ? (
+        <div className="slice-custom">
+          <span className="faint">编到第</span>
+          <input
+            className="input tiny"
+            type="number"
+            min={from + 1}
+            max={total}
+            value={limit}
+            onChange={(e) => {
+              const n = Number.parseInt(e.target.value, 10)
+              if (Number.isFinite(n)) onChange(Math.min(total, Math.max(from + 1, n)))
+            }}
+          />
+          <span className="faint">章</span>
+          <span style={{ flex: 1 }} />
           <span className="faint">
-            全书一次编完。长书会分卷并发，耗时与 token 都更多。
+            本次 <b className="gold">{stage}</b> 章 · 约 {estChars.toLocaleString()} 字
           </span>
-        ) : (
-          <span className="faint">建议先编 30 章：够读出世界与人物，也够看清味道。剩下的随时能续。</span>
-        )}
-        <span style={{ flex: 1 }} />
-        <button className="btn ghost" onClick={onBack}>
-          返回书架
+        </div>
+
+        <div className="slice-summary">
+          <div>
+            <span className="faint">平均每章</span>
+            <b>{avgChars.toLocaleString()} 字</b>
+          </div>
+          <div>
+            <span className="faint">预计分卷</span>
+            <b>{Math.max(1, Math.ceil(stage / 6))} 卷</b>
+          </div>
+          <div>
+            <span className="faint">编完还剩</span>
+            <b>{Math.max(0, total - limit).toLocaleString()} 章</b>
+          </div>
+        </div>
+
+        <div className="slice-foot">
+          {allAtOnce ? (
+            <span className="faint">全书一次编完。长书会分卷并发，耗时与 token 都更多。</span>
+          ) : (
+            <span className="faint">建议先编 30 章：够读出世界与人物，也够看清味道。剩下的随时能续。</span>
+          )}
+          <span style={{ flex: 1 }} />
+          <button className="btn ghost" onClick={onBack}>
+            返回书架
+          </button>
+          <button className="btn primary" onClick={onStart}>
+            {mode === 'extend' ? `续编第 ${from + 1}–${limit} 章` : `编译第 1–${limit} 章`}
+          </button>
+        </div>
+      </div>
+
+      <div className="card slice-outline">
+        <div className="log-head">
+          <span>本次会编进来的 {picked.length} 章</span>
+          <span style={{ flex: 1 }} />
+          <span className="faint">
+            第 {from + 1}–{limit} 章
+          </span>
+        </div>
+        <div className="slice-outline-body">
+          {shown.length === 0 ? (
+            <div className="faint" style={{ fontSize: 12.5 }}>
+              还在读目录…
+            </div>
+          ) : (
+            shown.map((ch) => (
+              <div key={ch.index} className="slice-ch">
+                <span className="idx">{ch.index}</span>
+                <span className="ttl">{ch.title || `第 ${ch.index} 章`}</span>
+                <span className="n">{ch.chars.toLocaleString()}</span>
+              </div>
+            ))
+          )}
+          {hidden > 0 ? (
+            <div className="slice-more faint">…还有 {hidden} 章没列出来</div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 编译失败：说清是什么问题、能不能修、怎么修。 */
+function FailurePanel({
+  message,
+  advice,
+  failedLabel,
+  onRetry,
+  onChangeScope,
+  onRaiseTokens,
+}: {
+  message: string
+  advice: FailureAdvice | null
+  failedLabel: string
+  onRetry: () => void
+  onChangeScope: () => void
+  onRaiseTokens: (n: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const hints = advice?.hints ?? []
+  return (
+    <div className="card fail-panel">
+      <div className="fail-head">
+        <span className="fail-dot" />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="fail-title">{advice?.title ?? '编译中断了'}</div>
+          <div className="faint" style={{ fontSize: 12 }}>
+            停在了「{failedLabel}」这一步
+          </div>
+        </div>
+      </div>
+
+      {hints.length ? (
+        <ul className="fail-hints">
+          {hints.map((h, i) => (
+            <li key={i}>{h}</li>
+          ))}
+        </ul>
+      ) : null}
+
+      <div className="fail-actions">
+        <button className="btn primary" onClick={onRetry}>
+          接着编
         </button>
-        <button className="btn primary" onClick={onStart}>
-          {mode === 'extend' ? `续编第 ${from + 1}–${limit} 章` : `编译第 1–${limit} 章`}
+        {advice?.raiseMaxTokensTo ? (
+          <button className="btn" onClick={() => onRaiseTokens(advice.raiseMaxTokensTo!)}>
+            把输出上限调到 {advice.raiseMaxTokensTo.toLocaleString()}
+          </button>
+        ) : null}
+        <button className="btn ghost" onClick={onChangeScope}>
+          改一下范围
+        </button>
+        <span style={{ flex: 1 }} />
+        <button className="btn ghost small" onClick={() => setOpen((v) => !v)}>
+          {open ? '收起原始报错' : '看原始报错'}
         </button>
       </div>
+
+      {open ? <pre className="fail-raw">{advice?.detail || message}</pre> : null}
     </div>
   )
 }

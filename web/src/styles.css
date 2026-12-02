@@ -1696,13 +1696,19 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
 :root[data-theme='light'] .dialog { border-color: rgba(58, 46, 32, 0.18); }
 :root[data-theme='light'] .theme-switch button.on { box-shadow: 0 1px 2px rgba(58, 44, 26, 0.16); }
 :root[data-theme='light'] .seal { box-shadow: 0 6px 18px -8px rgba(166, 58, 34, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.4); }
-}
 
 /* 先编多少章 */
-.slice-card {
+.slice-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 18px;
+  align-items: start;
   margin-top: 22px;
+}
+
+.slice-card {
   padding: 26px 28px;
-  max-width: 780px;
+  min-width: 0;
 }
 
 .slice-card h2 {
@@ -1779,11 +1785,182 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   border-top: 1px solid var(--line);
 }
 
+.slice-custom b.gold { font-weight: 600; font-size: 14px; }
+
+/* 三个小指标：平均字数 / 预计分卷 / 编完还剩 */
+.slice-summary {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.022);
+  border: 1px solid var(--line);
+}
+
+.slice-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.slice-summary .faint { font-size: 11px; }
+.slice-summary b {
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
 .slice-foot {
   display: flex;
   align-items: center;
   gap: 10px;
   font-size: 12px;
+}
+
+/* 右侧：本次将编的章节目录 */
+.slice-outline {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 240px);
+  min-height: 320px;
+  overflow: hidden;
+}
+
+.slice-outline .log-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  flex: none;
+}
+
+.slice-outline-body {
+  overflow-y: auto;
+  padding: 6px 8px 10px;
+  flex: 1;
+  min-height: 0;
+}
+
+.slice-ch {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.slice-ch:hover { background: rgba(255, 255, 255, 0.03); }
+
+.slice-ch .idx {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  color: var(--faint);
+  text-align: right;
+}
+
+.slice-ch .ttl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.slice-ch .n {
+  font-size: 10.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.slice-more {
+  padding: 8px 10px 2px;
+  font-size: 11.5px;
+  text-align: center;
+}
+
+/* 断点续跑提示 */
+.resume-line {
+  margin-top: 12px;
+  padding: 9px 13px;
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--jade);
+  background: rgba(121, 168, 154, 0.09);
+  border: 1px solid rgba(121, 168, 154, 0.26);
+}
+
+/* 编译失败面板 */
+.fail-panel {
+  margin-top: 18px;
+  padding: 18px 20px;
+  border-color: rgba(194, 73, 47, 0.34);
+  background: linear-gradient(180deg, rgba(194, 73, 47, 0.075), rgba(194, 73, 47, 0.02));
+}
+
+.fail-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  margin-bottom: 12px;
+}
+
+.fail-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--cinnabar);
+  box-shadow: 0 0 10px rgba(194, 73, 47, 0.8);
+  flex: none;
+}
+
+.fail-title {
+  font-family: var(--serif);
+  font-size: 16.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.fail-hints {
+  margin: 0 0 16px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12.8px;
+  line-height: 1.72;
+  color: var(--ink-dim);
+}
+
+.fail-hints li::marker { color: var(--gold); }
+
+.fail-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.fail-raw {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.42);
+  border: 1px solid var(--line);
+  color: var(--faint);
+  font-family: ui-monospace, monospace;
+  font-size: 10.8px;
+  line-height: 1.66;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
 }
 
 /* 编译完成面板 */
@@ -1809,9 +1986,17 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   background: rgba(211, 168, 106, .06);
 }
 
+@media (max-width: 1120px) {
+  .slice-layout { grid-template-columns: minmax(0, 1fr); }
+  .slice-outline { max-height: 340px; min-height: 0; }
+}
+
 @media (max-width: 860px) {
   .slice-presets { grid-template-columns: repeat(2, 1fr); }
   .slice-custom { flex-wrap: wrap; }
+  .slice-summary { grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 12px; }
+  .slice-summary b { font-size: 14px; }
+  .slice-ch { grid-template-columns: 28px minmax(0, 1fr) auto; gap: 7px; }
 }
 
 /* ���� ������壺��ҳ ���� */

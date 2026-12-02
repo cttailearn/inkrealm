@@ -82,14 +82,29 @@ export function resolveProfile(
   if (typeof saved?.reasoning === 'boolean') out.reasoning = saved.reasoning
   if (saved?.effort) out.effort = saved.effort
   if (settings.contextWindow > 0) out.contextWindow = settings.contextWindow
-  if (settings.maxTokens > 0) out.maxTokens = settings.maxTokens
+  /* settings.maxTokens 是「全局默认」，模型画像里手填的值才是「这个模型的真实能力」。
+     两者都有时以画像为准——否则给某个模型单独调过的上限，会被全局默认悄悄盖掉。 */
+  if (settings.maxTokens > 0 && !saved?.maxTokens) out.maxTokens = settings.maxTokens
   if (settings.reasoning !== 'off') {
-    out.reasoning = true
-    out.effort = settings.reasoning
+    /* settings 只是「默认要不要思考」；画像里明确写过 reasoning=false 就尊重画像 */
+    if (typeof saved?.reasoning !== 'boolean') {
+      out.reasoning = true
+      out.effort = settings.reasoning
+    }
   }
   if (!out.reasoning) out.effort = 'off'
+  /* 推理型模型的思维链和正文共用同一份输出预算。
+     预算太小时，模型还没开始写正文就先撞到上限（实测 4096 会直接 stop=length）。
+     这里兜一道底：开了推理就把预算抬到至少 16k，避免用户随手填个小数字就把编译废掉。
+     显式手填的 profile 仍然优先——高级用户想压窄输出是他们的自由。 */
+  if (out.reasoning && !saved?.maxTokens && out.maxTokens < REASONING_MIN_TOKENS) {
+    out.maxTokens = REASONING_MIN_TOKENS
+  }
   return out
 }
+
+/** 开了推理时的输出预算下限：低于这个数，思维链会先把预算吃穿。 */
+export const REASONING_MIN_TOKENS = 16_384
 
 function coerceProfile(input: Partial<ProfileEntry> & { provider: string; model: string }, prev?: ProfileEntry): ProfileEntry {
   const pick = (value: unknown, fallback: number, min: number, max: number): number => {

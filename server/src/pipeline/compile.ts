@@ -22,15 +22,17 @@ import type {
   ChapterCoverage,
 } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
+import { STEP_LABELS } from '../../../shared/types.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
-import { askJson, pMap } from '../agents/role.ts'
+import { askJson, askJsonShrink, pMap } from '../agents/role.ts'
 import { agentSystem } from '../agents/prompts-store.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
 import { adaptPassages } from './adapt.ts'
 import { addOmissions, attachScripts } from './beats.ts'
 import { makeRunner, type Runner, type StepDef } from './runner.ts'
+import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
 import {
   coerceCast,
   coerceIssues,
@@ -79,7 +81,10 @@ export const EXTEND_STEPS: StepDef[] = [
   { id: 'assemble', agent: 'compiler', desc: '接上前文并落盘' },
 ]
 
-type LevelOut = NonNullable<ReturnType<typeof coerceLevel>>
+export type LevelOut = NonNullable<ReturnType<typeof coerceLevel>>
+
+/** 已经编好的分卷：键是章节区间的 0 基下标（`from-to`）。 */
+export type LevelCache = Record<string, LevelOut>
 
 /**
  * 把分批编译出来的若干卷拼成一本完整蓝图。
@@ -291,6 +296,10 @@ async function planLevel(options: {
   spend: (trace: { tokens?: number }) => void
   /** 关卡设计的分批粒度：一次几章、一次最多几场、同时跑几卷 */
   tuning: { chaptersPerBatch: number; scenesPerBatch: number; concurrency: number }
+  /** 断点：已经编好的分卷直接复用，不再花钱重跑 */
+  cache?: LevelCache
+  /** 一卷刚编完就落盘，这样下一卷失败时这一卷的钱不算白花 */
+  onSlice?: (key: string, value: LevelOut) => void
 }): Promise<LevelOut> {
   const {
     chapters,
@@ -308,6 +317,7 @@ async function planLevel(options: {
     runner,
     signal,
     spend,
+    cache,
   } = options
 
   const planSlice = async (from: number, to: number, depth: number): Promise<LevelOut> => {
@@ -316,12 +326,23 @@ async function planLevel(options: {
     const absoluteFrom = chapterOffset + from + 1
     const absoluteTo = chapterOffset + to
     const tag = `第 ${absoluteFrom}–${absoluteTo} 章`
+
+    /* 断点命中：上一次已经把这卷编出来了，直接拿来用 */
+    const cacheKey = `${from}-${to}`
+    const cached = cache?.[cacheKey]
+    if (cached) {
+      runner.log('levelwright', 'info', `${tag}：复用上次已经编好的一卷（${cached.scenes.length} 场）`)
+      return cached
+    }
+
     try {
-      const res = (await askJson({
+      const res = (await askJsonShrink({
         backend,
         agent: 'levelwright',
         system: agentSystem('levelwright'),
-        user: JSON.stringify({
+        /* 输出预算不够时，主动把这一卷的场次与选项数量减半——宁少写几场，
+           也不要写到一半被砍断。章节内容本身一字不少，只是摊到更少的场景里。 */
+        build: (scale) => JSON.stringify({
           task: 'level',
           title: options.title,
           author: options.author,
@@ -330,8 +351,13 @@ async function planLevel(options: {
             count: batchCount,
             chapterFrom: absoluteFrom,
             chapterTo: absoluteTo,
-            sceneCount: sceneHint,
+            sceneCount: Math.max(2, Math.round(sceneHint * scale)),
             note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
+            ...(scale < 1
+              ? {
+                  brevity: `输出预算紧张：只写 ${Math.max(2, Math.round(sceneHint * scale))} 场，每场 3 条选项即可，summary/objective 各不超过 30 字。`,
+                }
+              : {}),
           },
           chapters: chapterPayload(slice, 1500, Math.min(options.tuning.chaptersPerBatch, slice.length)),
           analysis: compactAnalysis(analysis),
@@ -349,6 +375,8 @@ async function planLevel(options: {
             maxScenes: sceneHint + 3,
           }) as LevelOut | null,
         ...(signal ? { signal } : {}),
+        onShrink: (_s, why) =>
+          runner.log('levelwright', 'warn', `${tag} 输出被截断（${why.slice(0, 50)}），改成更小的一卷再问一次`),
       })) as unknown as { value: LevelOut; attempts: number; trace: { tokens?: number } }
       spend(res.trace)
       const v = res.value
@@ -357,6 +385,8 @@ async function planLevel(options: {
         'info',
         `${tag}：${v.scenes.length} 场 / ${v.scenes.reduce((n, s) => n + s.branches.length, 0)} 条选项 · ${(res.trace.tokens ?? 0).toLocaleString()} tokens${res.attempts > 1 ? ` · 修复 ${res.attempts - 1} 次` : ''}`,
       )
+      /* 每卷编完立刻落盘：下一卷失败时，这一卷的钱不算白花 */
+      options.onSlice?.(cacheKey, v)
       return v
     } catch (err) {
       const msg = err instanceof Error ? err.message.slice(0, 90) : '未知错误'
@@ -440,6 +470,16 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
   const backend = await makeBackend(options.settings)
   log('compiler', 'info', `接入模型：${backend.label}`)
+  if (backend.profile) {
+    const p = backend.profile
+    log(
+      'compiler',
+      'info',
+      `输出预算：单次最多 ${p.maxTokens.toLocaleString()} tokens · 上下文 ${p.contextWindow.toLocaleString()}${
+        p.effort && p.effort !== 'off' ? ` · 思考强度 ${p.effort}` : ''
+      }`,
+    )
+  }
   const tuning = levelTuning(options.settings)
 
   const base = {
@@ -449,8 +489,30 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     analysis: compactAnalysis(analysis),
   }
 
+  /* 断点：换书、换范围、改章节数都会让指纹变掉，旧断点自然失效 */
+  const fingerprint = fingerprintOf(raw, limit)
+  const saved = readCheckpoint(meta.id, fingerprint)
+  const cp: Checkpoint = saved ?? newCheckpoint(fingerprint, limit)
+  const reused = checkpointSteps(saved)
+  if (reused.length) {
+    emit({ type: 'resume', reused, savedChars: reused.length })
+    log('compiler', 'info', `接上次的断点继续：${reused.map((k) => STEP_LABELS[k] ?? k).join('、')} 已编好，直接复用，不再重跑`)
+  }
+  const saveCp = () => {
+    cp.savedAt = new Date().toISOString()
+    try {
+      writeCheckpoint(meta.id, cp)
+    } catch {
+      /* 断点写不进去不该让编译挂掉 */
+    }
+  }
+
   /* ── 2. 总控：定调 ── */
   const metaOut: MetaOut = await step('tone', 'compiler', async () => {
+    if (cp.tone) {
+      log('compiler', 'info', `复用上次判定的基调：${cp.tone.genre.join(' / ')} · ${cp.tone.tone}`)
+      return cp.tone
+    }
     try {
       const res = await askJson<MetaOut>({
         backend,
@@ -464,6 +526,8 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       spend(res.trace)
       log('compiler', 'info', `判定：${res.value.genre.join(' / ')} · ${res.value.tone}`)
       log('compiler', 'artifact', `一句话：${res.value.logline}`)
+      cp.tone = res.value
+      saveCp()
       return res.value
     } catch (err) {
       log('compiler', 'warn', `定调失败，改用本地统计结果：${err instanceof Error ? err.message.slice(0, 120) : '未知错误'}`)
@@ -478,67 +542,98 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
   /* ── 3. 世界 ── */
   const worldOut: WorldOut = await step('world', 'worldsmith', async () => {
-    const res = await askJson<WorldOut>({
+    if (cp.world) {
+      log('worldsmith', 'info', `复用上次搭好的世界：${cp.world.world.name} · ${cp.world.world.factions.length} 方势力`)
+      artifact('world', `${cp.world.world.name}\n${cp.world.world.synopsis}`)
+      return cp.world
+    }
+    const res = await askJsonShrink<WorldOut>({
       backend,
       agent: 'worldsmith',
       system: agentSystem('worldsmith'),
-      user: JSON.stringify({
+      build: (scale) => JSON.stringify({
         task: 'world',
         ...base,
         genre: metaOut.genre,
         tone: metaOut.tone,
         themes: metaOut.themes,
         excerpt: opening,
+        ...(scale < 1
+          ? { brevity: `输出预算紧张：地理 2 处、势力 2 方、规矩 2 条、冲突 1 桩即可，每条 desc 不超过 40 字。` }
+          : {}),
       }),
       coerce: (v) => coerceWorld(v),
       ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('worldsmith', 'warn', `输出被截断（${why.slice(0, 60)}），改成更小的世界再问一次`),
     })
     spend(res.trace)
     log('worldsmith', 'info', `${res.value.world.name} · ${res.value.world.factions.length} 方势力 · ${res.value.world.rules.length} 条规矩`)
     artifact('world', `${res.value.world.name}\n${res.value.world.synopsis}`)
+    cp.world = res.value
+    saveCp()
     return res.value
   })
 
   /* ── 4. 人物 ── */
   const characters: Character[] = await step('cast', 'castforge', async () => {
-    const res = await askJson<Character[]>({
+    if (cp.cast?.length) {
+      log('castforge', 'info', `复用上次铸好的人物：${cp.cast.map((c) => c.name).join('、')}`)
+      artifact('cast', cp.cast.map((c) => `${c.name}（${c.title}）— ${c.motivation}`).join('\n'))
+      return cp.cast
+    }
+    const res = await askJsonShrink<Character[]>({
       backend,
       agent: 'castforge',
       system: agentSystem('castforge'),
-      user: JSON.stringify({
+      build: (scale) => JSON.stringify({
         task: 'cast',
         ...base,
         tone: metaOut.tone,
         world: { name: worldOut.world.name, era: worldOut.world.era, factions: worldOut.world.factions },
         mustInclude: analysis.names.slice(0, 8).map((x) => x.name),
+        ...(scale < 1
+          ? { brevity: '输出预算紧张：只写 3 个人（1 位主角 + 2 位关键人物），每个字段都短，secret 一句话说完。' }
+          : {}),
       }),
       coerce: (v) => coerceCast(v, analysis.names.slice(0, 6).map((x) => x.name)),
       ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('castforge', 'warn', `输出被截断（${why.slice(0, 60)}），先铸 3 个人，剩下的续编再补`),
     })
     spend(res.trace)
     log('castforge', 'info', `铸造 ${res.value.length} 人：${res.value.map((c) => c.name).join('、')}`)
     artifact('cast', res.value.map((c) => `${c.name}（${c.title}）— ${c.motivation}`).join('\n'))
+    cp.cast = res.value
+    saveCp()
     return res.value
   })
 
   /* ── 5. 地图 ── */
   const locations: GameLocation[] = await step('plot', 'cartographer', async () => {
-    const res = await askJson<GameLocation[]>({
+    if (cp.plot?.length) {
+      log('cartographer', 'info', `复用上次画好的地图：${cp.plot.length} 个地点`)
+      artifact('map', cp.plot.map((l) => `${l.name}（危险 ${l.danger}）→ ${l.connections.join('、') || '死路'}`).join('\n'))
+      return cp.plot
+    }
+    const res = await askJsonShrink<GameLocation[]>({
       backend,
       agent: 'cartographer',
       system: agentSystem('cartographer'),
-      user: JSON.stringify({
+      build: (scale) => JSON.stringify({
         task: 'cartographer',
         ...base,
         world: { name: worldOut.world.name, geography: worldOut.world.geography },
         places: analysis.places.slice(0, 8).map((x) => x.name),
+        ...(scale < 1 ? { brevity: '输出预算紧张：只画 3 个地点，desc 与 atmosphere 各不超过 30 字。' } : {}),
       }),
       coerce: (v) => coerceMap(v),
       ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('cartographer', 'warn', `输出被截断（${why.slice(0, 60)}），先画 3 个关键地点`),
     })
     spend(res.trace)
     log('cartographer', 'info', `${res.value.length} 个地点，${res.value.reduce((n, l) => n + l.connections.length, 0)} 条通路`)
     artifact('map', res.value.map((l) => `${l.name}（危险 ${l.danger}）→ ${l.connections.join('、') || '死路'}`).join('\n'))
+    cp.plot = res.value
+    saveCp()
     return res.value
   })
 
@@ -546,6 +641,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
      一次让模型写 12 场，输出窗口会被思维链吃穿（实测 stop=length）。
      所以 6 章一卷、最多 6 场；某一卷失败就把它对半劈开重来。 */
   const level = await step('level', 'levelwright', async () => {
+    cp.level = cp.level ?? {}
     const merged = await planLevel({
       chapters,
       chapterOffset: 0,
@@ -566,6 +662,11 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       ...(signal ? { signal } : {}),
       spend,
       tuning,
+      cache: cp.level,
+      onSlice: (key, value) => {
+        cp.level![key] = value
+        saveCp()
+      },
     })
     chainCanon(merged)
     log('levelwright', 'info', `${merged.acts.length} 幕 / ${merged.scenes.length} 场 / ${merged.endings.length} 个结局`)
@@ -687,6 +788,8 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   })
 
   runner.finish()
+  /* 整本编完，断点功成身退。下次再点编译就是真的从头开始。 */
+  clearCheckpoint(meta.id)
   emit({ type: 'done', meta: finalMeta })
   return finalMeta
 }

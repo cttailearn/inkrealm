@@ -650,13 +650,35 @@ export interface ProviderInfo {
 
 /* ─────────────────────────── SSE 事件 ─────────────────────────── */
 
+/**
+ * 编译失败的原因分类。
+ *
+ * 这几种失败的处理方式完全不同：输出被思维链吃穿要调大上限，密钥不对要去改设置，
+ * 网络抖动直接重试就好。把它们混成一句「编译失败」等于什么都没说。
+ */
+export type FailureKind = 'truncated' | 'auth' | 'rate' | 'network' | 'timeout' | 'json' | 'config' | 'aborted' | 'unknown'
+
+export interface FailureAdvice {
+  kind: FailureKind
+  /** 一句话说清是什么问题 */
+  title: string
+  /** 原样保留的技术细节，给想细看的人 */
+  detail: string
+  /** 可操作的建议，每条都能照着做 */
+  hints: string[]
+  /** 如果调大输出上限就能解决，这里给出建议值 */
+  raiseMaxTokensTo?: number
+}
+
 export type CompileEvent =
   | { type: 'state'; state: CompileState }
   | { type: 'step'; step: CompileStep }
   | { type: 'log'; entry: CompileLogEntry }
   | { type: 'artifact'; name: string; preview: string }
   | { type: 'done'; meta: ProjectMeta }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; advice?: FailureAdvice }
+  /** 这次编译复用了上次的哪些步骤（断点续跑） */
+  | { type: 'resume'; reused: string[]; savedChars: number }
 
 /* ─────────────────────────── 接口返回 ─────────────────────────── */
 

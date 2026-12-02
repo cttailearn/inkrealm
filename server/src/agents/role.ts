@@ -16,11 +16,14 @@ import { asRecord, parseJsonLoose } from '../util/json.ts'
 
 export class RoleError extends Error {
   readonly agent: AgentKey
+  /** 输出被长度上限截断：这类失败重试原样提问没用，必须把问题缩小 */
+  readonly truncated: boolean
 
-  constructor(message: string, agent: AgentKey) {
+  constructor(message: string, agent: AgentKey, truncated = false) {
     super(message)
     this.name = 'RoleError'
     this.agent = agent
+    this.truncated = truncated
   }
 }
 
@@ -75,6 +78,26 @@ function configuredTimeoutMs(): number {
   return cachedTimeout || DEFAULT_TIMEOUT_MS
 }
 
+/**
+ * 输出预算越大，等的时间就该越长。
+ *
+ * 一个 16k 输出的推理模型调用，光把 token 吐完就可能要四五分钟——如果超时还按
+ * 小输出的标准来，用户只会看到「超时」两个字，而其实模型正在正常写。
+ * 这里按 40 tokens/秒 的保守速度给预算配时间，再和设置里的超时取大者：
+ * 设置是下限，不是上限。
+ */
+export function budgetTimeoutMs(model: Model<Api> | undefined, configured: number): number {
+  const budget = Number(model?.maxTokens ?? 0)
+  if (!Number.isFinite(budget) || budget <= 0) return configured
+  const needed = Math.round((budget / 40) * 1000) + 60_000
+  return Math.max(configured, needed)
+}
+
+/** 这次失败是不是「等一会儿再问就好」的那种。 */
+export function isTransientMessage(msg: string): boolean {
+  return TRANSIENT.test(msg)
+}
+
 /** 跑一次角色智能体，返回纯文本 + 调用轨迹。 */
 export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
   const started = performance.now()
@@ -100,7 +123,7 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     }
   })
 
-  const timeoutMs = options.timeoutMs ?? configuredTimeoutMs()
+  const timeoutMs = options.timeoutMs ?? budgetTimeoutMs(options.backend.model, configuredTimeoutMs())
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
@@ -163,7 +186,11 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     const why = lastAssistant
       ? `（stop=${String(lastAssistant.stopReason ?? '?')}，tokens=${lastAssistant.usage?.totalTokens ?? '?'}）`
       : ''
-    throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 没有返回任何内容${why}`, options.agent)
+    throw new RoleError(
+      `${AGENT_NAMES[options.agent] ?? options.agent} 没有返回任何内容${why}`,
+      options.agent,
+      String(lastAssistant?.stopReason ?? '') === 'length',
+    )
   }
   return { text, trace }
 }
@@ -178,7 +205,7 @@ export interface AskJsonOptions<T> extends Omit<RoleRunOptions, 'agent'> {
 
 /** 网络抖动、限流、网关 5xx：这些错不该让整次编译翻车，等一会儿再问一遍。 */
 const TRANSIENT =
-  /(connect timeout|timed out|timeout|econnreset|econnrefused|etimedout|socket hang up|fetch failed|network|429|500|502|503|504|internal server error|bad gateway|service unavailable|overloaded)/i
+  /(connect timeout|timed out|timeout|econnreset|econnrefused|etimedout|socket hang up|fetch failed|network|429|500|502|503|504|internal server error|bad gateway|service unavailable|overloaded|超时|没有响应|网络|连接被重置|限流|稍后重试|服务不可用)/i
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export interface AskJsonResult<T> {
@@ -205,7 +232,9 @@ export async function askJson<T>(options: AskJsonOptions<T>): Promise<AskJsonRes
     } catch (err) {
       // 网络抖动 / 限流：同一个问题再问一遍，最多三次
       const msg = err instanceof Error ? err.message : String(err)
-      const transient = TRANSIENT.test(msg)
+      /* 截断不是抖动：原样再问一次只会再截一次，白白再烧一遍 token。
+         交给上层收缩问题（劈半重来 / 减少场次 / 调大上限）。 */
+      const transient = TRANSIENT.test(msg) && !isTruncation(err)
       if (transient && attempt <= retries) {
         await sleep(1200 * attempt * attempt)
         continue
@@ -225,9 +254,86 @@ export async function askJson<T>(options: AskJsonOptions<T>): Promise<AskJsonRes
     }
   }
   const snippet = (lastTrace?.raw ?? '').slice(0, 240).replace(/\s+/g, ' ')
-  throw new RoleError(`${AGENT_NAMES[options.agent] ?? options.agent} 输出不合规（${lastError}）：${snippet}`, options.agent)
+  /* 输出被截断时，最后一次的 raw 也一定是不完整的，标出来让上层换个问法 */
+  const cut = /stop=length/.test(lastError) || (lastTrace?.stopReason ?? '') === 'length'
+  throw new RoleError(
+    `${AGENT_NAMES[options.agent] ?? options.agent} 输出不合规（${lastError}）：${snippet}`,
+    options.agent,
+    cut,
+  )
 }
 
+/** 是不是「输出被长度上限截断」这类错误：重试原样提问没用，得把问题缩小或调大上限。 */
+export function isTruncation(err: unknown): boolean {
+  if (err instanceof RoleError) return err.truncated
+  const msg = err instanceof Error ? err.message : String(err)
+  return /stop=length|max_tokens|maximum context|context length exceeded|output limit/i.test(msg)
+}
+
+/** 截断后追加的收缩指令：不改变任务，只要求交一份更小的作业。 */
+const SHRINK_HINT = `
+
+---
+【空间不够了】上一次你写到一半就被输出长度上限砍断了。这次请交一份<b>最小可用</b>的版本：
+条目数量减到原先的一半以内，每段文字控制在 40 字以内，不要修饰语，不要举例。
+结构必须完整（该闭合的括号、引号、数组都要闭合），宁可少写也不要写一半。`
+
+export interface AskShrinkOptions<T> {
+  backend: Backend
+  agent: AgentKey
+  system: string
+  /** 按 scale 拼用户消息；scale < 1 时应该要求更少的东西 */
+  build: (scale: number) => string
+  coerce: (value: Record<string, unknown>) => T | null
+  signal?: AbortSignal
+  rawLimit?: number
+  /** 截断后要不要自动收缩；默认 true。少数步骤（如叙事正文）不需要 */
+  shrink?: boolean
+  /** 收缩时打声招呼，方便用户在日志里看懂发生了什么 */
+  onShrink?: (scale: number, reason: string) => void
+  /** 测试注入；默认走真 askJson */
+  ask?: typeof askJson
+}
+
+/** 收缩序列：原样 → 六成 → 三成半。三次都截断就认输。 */
+export const SHRINK_SCALES = [1, 0.6, 0.35] as const
+
+/**
+ * 会自己把作业改小的 askJson。
+ *
+ * 输出被截断时原样重试没有意义——模型只会把同样的内容再写一半又被砍断。
+ * 所以第一次按原样问；一旦撞上 length，就把「要几样东西」按 0.6 → 0.35 收缩，
+ * 让它在同一个输出预算里交出一份完整但更小的结果。三次都不行才报错。
+ */
+export async function askJsonShrink<T>(options: AskShrinkOptions<T>): Promise<AskJsonResult<T> & { scale: number }> {
+  const ask = options.ask ?? askJson
+  const scales = options.shrink === false ? [1] : [...SHRINK_SCALES]
+  let lastError: unknown
+
+  for (let i = 0; i < scales.length; i++) {
+    const scale = scales[i]!
+    try {
+      const res = await ask<T>({
+        backend: options.backend,
+        agent: options.agent,
+        system: options.system,
+        user: options.build(scale) + (i === 0 ? '' : SHRINK_HINT),
+        coerce: options.coerce,
+        retries: i === 0 ? 2 : 1,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.rawLimit ? { rawLimit: options.rawLimit } : {}),
+      })
+      return { ...res, scale }
+    } catch (err) {
+      lastError = err
+      if (!isTruncation(err)) throw err
+      const next = scales[i + 1]
+      if (next === undefined) break
+      options.onShrink?.(next, err instanceof Error ? err.message : String(err))
+    }
+  }
+  throw lastError
+}
 /** 受限并发跑一组任务，保持输入顺序返回。 */
 export async function pMap<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length)

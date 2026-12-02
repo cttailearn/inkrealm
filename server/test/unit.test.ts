@@ -10,6 +10,10 @@ import { attachPassages } from '../src/pipeline/passage.ts'
 import { applyEdits, coerceEdits } from '../src/pipeline/adapt.ts'
 import { playTurn, PlayError } from '../src/game/play.ts'
 import { chainCanon } from '../src/pipeline/compile.ts'
+import { askJsonShrink, isTruncation, RoleError, budgetTimeoutMs, isTransientMessage } from '../src/agents/role.ts'
+import { resolveProfile, saveProfile, deleteProfile } from '../src/llm/profiles.ts'
+import { classifyFailure } from '../src/pipeline/failure.ts'
+import { checkpointSteps, fingerprintOf, newCheckpoint } from '../src/pipeline/checkpoint.ts'
 import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
 
 /* ───────────── JSON 修复 ───────────── */
@@ -518,4 +522,223 @@ test('checkEnding：半本书走到最后一场只「暂停」，不判通关', 
   /* 全书都编完了：同样位置就该给结局 */
   ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
   assert.notEqual(checkEnding(blueprint as never, state), null)
+})
+
+/* ───────────────────────── 编译失败分类 ───────────────────────── */
+
+test('classifyFailure：思维链吃穿输出预算时，建议调大上限并给出具体数字', () => {
+  const advice = classifyFailure(
+    '世界观构架师 没有返回任何内容（stop=length，tokens=13435）',
+    { maxTokens: 4096, reasoning: 'medium' } as never,
+  )
+  assert.equal(advice.kind, 'truncated')
+  assert.ok(advice.raiseMaxTokensTo! >= 16384, '建议值要明显高于原来')
+  assert.ok(advice.hints.some((h) => h.includes('思维链')), '要说明思维链也吃输出预算')
+  assert.ok(advice.hints.some((h) => h.includes('4096')), '要点出当前的具体值')
+})
+
+test('classifyFailure：密钥失效与网络抖动分得开', () => {
+  assert.equal(classifyFailure('401: {"message":"Authentication Fails"}').kind, 'auth')
+  assert.equal(classifyFailure('502: bad gateway').kind, 'network')
+  assert.equal(classifyFailure('429 rate limit exceeded').kind, 'rate')
+  /* 网络类值得自动重试，密钥类重试多少次都没用 */
+  assert.equal(classifyFailure('502: bad gateway').hints.length > 0, true)
+})
+
+test('classifyFailure：不认识的报错也要给出可执行建议，不能只说“失败”', () => {
+  const advice = classifyFailure('something odd happened')
+  assert.equal(advice.kind, 'unknown')
+  assert.ok(advice.title.length > 0)
+  assert.ok(advice.hints.length > 0)
+  assert.ok(advice.hints[0]!.includes('重试'))
+})
+
+test('classifyFailure：JSON 不合规会一并建议调大输出上限', () => {
+  const advice = classifyFailure('世界观构架师 输出不合规（无法解析为 JSON）：{"world":{"name":"临', {
+    maxTokens: 4096,
+  } as never)
+  assert.equal(advice.kind, 'json')
+  assert.ok(advice.raiseMaxTokensTo! > 4096, '截断导致的 JSON 残缺，调大上限才有用')
+})
+
+/* ───────────────────────── 断点续跑 ───────────────────────── */
+
+test('fingerprintOf：原文或章节范围一变，旧断点就作废', () => {
+  const a = fingerprintOf('第一章 风起\n\n正文内容', 10)
+  assert.equal(a, fingerprintOf('第一章 风起\n\n正文内容', 10), '同样的输入必须得到同样的指纹')
+  assert.notEqual(a, fingerprintOf('第一章 风起\n\n正文内容', 20), '换了范围就换指纹')
+  assert.notEqual(a, fingerprintOf('第一章 风起\n\n别的正文', 10), '换了原文就换指纹')
+})
+
+test('checkpointSteps：只报已经存下来的步骤', () => {
+  const cp = newCheckpoint('fp', 12)
+  assert.deepEqual(checkpointSteps(cp), [])
+  cp.tone = { logline: '一句话', genre: ['悬疑'], tone: '冷', themes: [] }
+  assert.deepEqual(checkpointSteps(cp), ['tone'])
+  cp.cast = [{ id: 'c1', name: '沈砚' } as never]
+  assert.deepEqual(checkpointSteps(cp), ['tone', 'cast'])
+})
+
+/* ───────────────────────── 截断：改小问题再问 ───────────────────────── */
+
+test('isTruncation：输出被长度上限砍断能被认出来', () => {
+  assert.equal(isTruncation(new RoleError('没有返回任何内容（stop=length，tokens=13435）', 'worldsmith', true)), true)
+  /* 即使没有 truncated 标记，错误文本里写着 stop=length 也算 */
+  assert.equal(isTruncation(new Error('xxx（stop=length，tokens=99）')), true)
+  assert.equal(isTruncation(new RoleError('401 密钥无效', 'worldsmith')), false)
+  assert.equal(isTruncation(new Error('fetch failed')), false)
+})
+
+test('askJsonShrink：撞到长度上限就把问题改小，不会原样重问', async () => {
+  const asked: number[] = []
+  const fakeBackend = { local: false, providerId: 'fake', modelId: 'fake', model: {}, label: 'fake' } as never
+
+  /* 假 ask：只有收缩到 0.6 以下才肯给出完整答案，之前一律报截断 */
+  const res = await askJsonShrink<{ cast: number }>({
+    backend: fakeBackend,
+    agent: 'castforge',
+    system: 'sys',
+    build: (scale) => {
+      asked.push(scale)
+      return scale < 1 ? '只写 3 个人' : '写全部人物'
+    },
+    coerce: (v) => (typeof v.cast === 'number' ? { cast: v.cast } : null),
+    ask: (async (opts: { user: string }) => {
+      if (opts.user.startsWith('写全部人物')) {
+        throw new RoleError('铸形师 没有返回任何内容（stop=length，tokens=9000）', 'castforge', true)
+      }
+      return { value: { cast: 3 }, trace: {} as never, attempts: 1 }
+    }) as never,
+  })
+
+  assert.equal(res.scale, 0.6, '第二次应该收缩到六成')
+  assert.equal(res.value.cast, 3)
+  assert.deepEqual(asked, [1, 0.6], '只该问两次：原样一次、收缩一次')
+})
+
+test('askJsonShrink：收缩指令会真的附加到提问里', async () => {
+  const users: string[] = []
+  const fakeBackend = { local: false, providerId: 'fake', modelId: 'fake', model: {}, label: 'fake' } as never
+  let n = 0
+
+  await askJsonShrink<{ ok: boolean }>({
+    backend: fakeBackend,
+    agent: 'worldsmith',
+    system: 'sys',
+    build: (scale) => `规模=${scale}`,
+    coerce: (v) => (v.ok === true ? { ok: true } : null),
+    ask: (async (opts: { user: string }) => {
+      users.push(opts.user)
+      n++
+      if (n === 1) throw new RoleError('（stop=length）', 'worldsmith', true)
+      return { value: { ok: true }, trace: {} as never, attempts: 1 }
+    }) as never,
+  })
+
+  assert.equal(users.length, 2)
+  assert.ok(!users[0]!.includes('空间不够了'), '第一次是正常提问，不该带收缩指令')
+  assert.ok(users[1]!.includes('空间不够了'), '第二次必须告诉模型「交一份最小的」')
+  assert.ok(users[1]!.includes('规模=0.6'), 'scale 要传进 build')
+})
+
+test('askJsonShrink：不是截断的错就直接抛，不做无谓的收缩重试', async () => {
+  const fakeBackend = { local: false, providerId: 'fake', modelId: 'fake', model: {}, label: 'fake' } as never
+  let calls = 0
+  await assert.rejects(
+    () =>
+      askJsonShrink<{ ok: boolean }>({
+        backend: fakeBackend,
+        agent: 'worldsmith',
+        system: 'sys',
+        build: () => 'q',
+        coerce: () => ({ ok: true }),
+        ask: (async () => {
+          calls++
+          throw new RoleError('worldsmith 返回错误：401 密钥无效', 'worldsmith')
+        }) as never,
+      }),
+    /401/,
+  )
+  assert.equal(calls, 1, '密钥错了重试多少次都没用，只该问一次')
+})
+
+test('resolveProfile：模型画像里手填的上限，不会被 settings 的全局默认盖掉', () => {
+  const settings = {
+    provider: 'p',
+    model: 'm',
+    apiKey: 'k',
+    baseUrl: '',
+    temperature: 0.8,
+    lang: 'zh-CN',
+    speed: 'full',
+    verbosity: 'normal',
+    chaptersPerBatch: 6,
+    scenesPerBatch: 6,
+    levelConcurrency: 2,
+    timeoutSec: 240,
+    maxTokens: 32_768,
+    maxTurns: 240,
+    reasoning: 'medium',
+    contextWindow: 131_072,
+    vision: false,
+  } as never
+
+  /* 画像说了这个模型只有 700 —— 就该是 700 */
+  saveProfile({ provider: 'p', model: 'm', maxTokens: 700, reasoning: false })
+  const p = resolveProfile(settings, 'p', 'm')
+  assert.equal(p.maxTokens, 700, '画像的手填值优先于 settings 的全局默认')
+  assert.equal(p.reasoning, false, '画像明确写了不推理，就不能被 settings 打开')
+
+  deleteProfile('p', 'm')
+  /* 没有画像时，settings 说了算，并按推理下限兜底 */
+  const q = resolveProfile(settings, 'p', 'm')
+  assert.equal(q.maxTokens, 32_768)
+  assert.equal(q.reasoning, true)
+})
+
+test('budgetTimeoutMs：输出预算大时，超时时间跟着放大', () => {
+  /* 16k 输出的推理模型，光吐字就可能要几分钟；240 秒不够 */
+  const big = budgetTimeoutMs({ maxTokens: 16_384 } as never, 240_000)
+  assert.ok(big > 240_000, `16k 预算的等待时间应大于 4 分钟，实际 ${big}`)
+  assert.ok(big < 900_000, `也不该无限放大，实际 ${big}`)
+
+  /* 小输出照设置的来，不要无端拉长等待 */
+  assert.equal(budgetTimeoutMs({ maxTokens: 512 } as never, 240_000), 240_000)
+
+  /* 模型没声明预算时，按设置 */
+  assert.equal(budgetTimeoutMs(undefined, 180_000), 180_000)
+  assert.equal(budgetTimeoutMs({ maxTokens: 0 } as never, 120_000), 120_000)
+})
+
+test('TRANSIENT 也认中文错误：超时不该被当成内容错误', async () => {
+  /* 「超时」「没有响应」这类中文提示必须进重试分支，
+     否则一次网关抖动就会把整次编译判死。 */
+  const chinese = ['世界观构架师 超时：240 秒没有响应', '连接被重置', '服务暂时不可用，请稍后重试']
+  for (const msg of chinese) {
+    assert.ok(isTransientMessage(msg), `应当视作可重试：${msg}`)
+  }
+  assert.ok(!isTransientMessage('世界观构架师 输出不合规（无法解析为 JSON）'))
+})
+
+test('askJsonShrink：三次都截断才认输，并把最后的错误抛出去', async () => {
+  const fakeBackend = { local: false, providerId: 'fake', modelId: 'fake', model: {}, label: 'fake' } as never
+  const scales: number[] = []
+  await assert.rejects(
+    () =>
+      askJsonShrink<{ ok: boolean }>({
+        backend: fakeBackend,
+        agent: 'levelwright',
+        system: 'sys',
+        build: (scale) => {
+          scales.push(scale)
+          return 'q'
+        },
+        coerce: () => ({ ok: true }),
+        ask: (async () => {
+          throw new RoleError('（stop=length）', 'levelwright', true)
+        }) as never,
+      }),
+    /stop=length/,
+  )
+  assert.deepEqual(scales, [1, 0.6, 0.35])
 })

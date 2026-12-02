@@ -93,6 +93,11 @@ export function removeDir(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true })
 }
 
+/** 删一个文件；不存在也不算错。 */
+export function removeFile(file: string): void {
+  fs.rmSync(file, { force: true })
+}
+
 export function statSafe(p: string): fs.Stats | undefined {
   try {
     return fs.statSync(p)
