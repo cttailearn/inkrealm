@@ -446,6 +446,8 @@ export interface TurnRecord {
 export interface SessionData {
   id: string
   projectId: string
+  /** 玩家自己起的名字，空则由界面按场景推一个 */
+  title?: string
   state: GameState
   turns: TurnRecord[]
   createdAt: string
@@ -455,6 +457,7 @@ export interface SessionData {
 /** 存档列表里的一条：只放界面上要显示的，不放整份状态。 */
 export interface SaveInfo {
   id: string
+  title?: string
   createdAt: string
   updatedAt: string
   turns: number

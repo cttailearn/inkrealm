@@ -22,7 +22,7 @@ import type {
   WorldBible,
 } from '../../shared/types.ts'
 import { BRANCH_KIND_LABELS, DEFAULT_CLOCKS, DEFAULT_STATS, ENDING_LABELS, ITEM_KIND_LABELS, ROLE_LABELS } from '../../shared/types.ts'
-import { del, getJson, postJson } from './api.ts'
+import { del, getJson, patchJson, postJson } from './api.ts'
 import { Avatar, Meter, Modal, Spinner } from './ui.tsx'
 
 interface Props {
@@ -226,6 +226,11 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
   const [pendingPick, setPendingPick] = useState('')
   const [saves, setSaves] = useState<SaveInfo[]>([])
   const [restartOpen, setRestartOpen] = useState(false)
+  /* 正在改名的存档 id 与输入框里的草稿 */
+  const [renaming, setRenaming] = useState<string | null>(null)
+  const [renameText, setRenameText] = useState('')
+  /* 窄屏：左右栏收成抽屉，同一时刻只开一个 */
+  const [drawer, setDrawer] = useState<'left' | 'right' | null>(null)
   /** 横向翻到第几屏（0 基）。最后一屏是「做决定」的那一屏。 */
   const [pageIdx, setPageIdx] = useState(0)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -296,6 +301,21 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
       await refreshSaves()
     },
     [projectId, refreshSaves],
+  )
+
+  /** 改名只是标签，不动任何进度。 */
+  const commitRename = useCallback(
+    async (id: string) => {
+      try {
+        await patchJson(`/api/projects/${projectId}/saves/${id}`, { title: renameText })
+        if (session?.id === id) setSession((prev) => (prev ? { ...prev, title: renameText.trim() || undefined } : prev))
+        setRenaming(null)
+        await refreshSaves()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [projectId, refreshSaves, renameText, session?.id],
   )
 
   const load = useCallback(async () => {
@@ -558,9 +578,13 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
         </div>
       ) : null}
 
-      <div className="table">
+      <div className={`table${drawer ? ' drawer-open' : ''}`}>
+        {drawer ? <button type="button" className="drawer-scrim" aria-label="关上抽屉" onClick={() => setDrawer(null)} /> : null}
         {/* ── 左栏：此刻的处境 ── */}
-        <aside className="table-col left">
+        <aside className={`table-col left${drawer === 'left' ? ' drawer' : ''}`}>
+          <button type="button" className="drawer-close" aria-label="关上这一栏" onClick={() => setDrawer(null)}>
+            ×
+          </button>
           <div className="side-scroll">
             <section className="card scene-card">
               <div className="eyebrow">{act ? act.title : `第 ${session?.state.turn ?? 0} 回合`}</div>
@@ -670,11 +694,17 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
               <span className="rt-page">
                 {pageIdx + 1} <em>/</em> {pageCount}
               </span>
+              <button type="button" className="rt-btn drawer-btn left" onClick={() => setDrawer('left')}>
+                处境
+              </button>
               {session?.turns.length ? (
                 <button type="button" className="rt-btn" onClick={() => setHistoryOpen(true)}>
                   回看
                 </button>
               ) : null}
+              <button type="button" className="rt-btn drawer-btn right" onClick={() => setDrawer('right')}>
+                存档
+              </button>
             </div>
             <span className="rt-meter" aria-hidden>
               <i style={{ width: `${Math.round(((pageIdx + 1) / pageCount) * 100)}%` }} />
@@ -870,7 +900,10 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
         ) : null}
 
         {/* ── 右栏：这本书 ── */}
-        <aside className="table-col right">
+        <aside className={`table-col right${drawer === 'right' ? ' drawer' : ''}`}>
+          <button type="button" className="drawer-close" aria-label="关上这一栏" onClick={() => setDrawer(null)}>
+            ×
+          </button>
           <div className="side-scroll">
             <section className="card">
               <div className="card-head">
@@ -991,13 +1024,53 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
                   saves.map((s) => (
                     <div className="save-row" key={s.id}>
                       <div className="save-meta">
-                        <div className="save-when">
-                          {s.ended ? `已结束 · ${s.endingTitle ?? s.sceneTitle}` : s.sceneTitle || '开局'}
-                          {s.id === session?.id ? <span className="tag">当前</span> : null}
-                        </div>
-                        <div className="save-sub">
-                          {whenText(s.updatedAt)} · {s.turns} 回合{s.chapter ? ` · ${s.chapter}` : ''}
-                        </div>
+                        {renaming === s.id ? (
+                          <>
+                            <input
+                              className="input"
+                              autoFocus
+                              maxLength={40}
+                              value={renameText}
+                              placeholder="给这一局起个名字，比如「走岔路那次」"
+                              onChange={(e) => setRenameText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void commitRename(s.id)
+                                if (e.key === 'Escape') setRenaming(null)
+                              }}
+                            />
+                            <div className="save-sub">
+                              <button type="button" className="btn primary small" onClick={() => void commitRename(s.id)}>
+                                保存名字
+                              </button>
+                              <button type="button" className="btn ghost small" onClick={() => setRenaming(null)}>
+                                取消
+                              </button>
+                              <span className="faint">留空就按场景自动取名</span>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="save-when">
+                              {s.title || (s.ended ? `已结束 · ${s.endingTitle ?? s.sceneTitle}` : s.sceneTitle || '开局')}
+                              {s.id === session?.id ? <span className="tag">当前</span> : null}
+                              <button
+                                type="button"
+                                className="save-rename"
+                                title="给这一局改名"
+                                onClick={() => {
+                                  setRenaming(s.id)
+                                  setRenameText(s.title ?? '')
+                                }}
+                              >
+                                改名
+                              </button>
+                            </div>
+                            <div className="save-sub">
+                              {s.title ? `${s.ended ? `已结束 · ${s.endingTitle ?? s.sceneTitle}` : s.sceneTitle || '开局'} · ` : ''}
+                              {whenText(s.updatedAt)} · {s.turns} 回合{s.chapter ? ` · ${s.chapter}` : ''}
+                            </div>
+                          </>
+                        )}
                       </div>
                       {s.id === session?.id ? null : (
                         <button type="button" className="btn ghost small" onClick={() => void loadSave(s.id)}>

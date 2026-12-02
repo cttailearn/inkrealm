@@ -230,6 +230,7 @@ api.get('/projects/:id/saves', (c) => {
     const ending = s.state.endingId ? blueprint?.endings.find((e) => e.id === s.state.endingId) : undefined
     saves.push({
       id: s.id,
+      ...(s.title ? { title: s.title } : {}),
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       turns: s.turns.length,
@@ -244,6 +245,24 @@ api.get('/projects/:id/saves', (c) => {
   return c.json({ saves })
 })
 
+/** 给一份存档改名：只是标签，不影响任何进度。 */
+api.patch('/projects/:id/saves/:sid', async (c) => {
+  const id = c.req.param('id')
+  const meta = readMeta(id)
+  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const sid = c.req.param('sid')
+  const session = readSession(id, sid)
+  if (!session) return c.json({ error: '没有这个存档' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown }
+  const raw = typeof body.title === 'string' ? body.title.trim().replace(/\s+/g, ' ') : ''
+  if (raw.length > 40) return c.json({ error: '名字太长了：最多 40 个字' }, 400)
+  const next: SessionData = { ...session, updatedAt: session.updatedAt }
+  if (raw) next.title = raw
+  else delete next.title
+  writeSession(next)
+  return c.json({ ok: true, title: next.title ?? '' })
+})
+
 api.delete('/projects/:id/saves/:sid', (c) => {
   const id = c.req.param('id')
   const meta = readMeta(id)
@@ -256,7 +275,7 @@ api.delete('/projects/:id/saves/:sid', (c) => {
   return c.json({ ok: true, left: left.length })
 })
 
-api.post('/projects/:id/sessions', (c) => {
+api.post('/projects/:id/sessions', async (c) => {
   const id = c.req.param('id')
   const meta = readMeta(id)
   const bible = readBible(id)
@@ -264,9 +283,13 @@ api.post('/projects/:id/sessions', (c) => {
   if (!meta || !bible || !blueprint) return c.json({ error: '工程尚未编译完成' }, 400)
   if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
 
+  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown }
+  const wanted = typeof body.title === 'string' ? body.title.trim().replace(/\s+/g, ' ').slice(0, 40) : ''
+
   const session: SessionData = {
     id: newId('save'),
     projectId: id,
+    ...(wanted ? { title: wanted } : {}),
     state: initState(bible, blueprint),
     turns: [],
     createdAt: nowIso(),
