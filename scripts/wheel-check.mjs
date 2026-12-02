@@ -59,7 +59,14 @@ try {
   const arm = () =>
     page.evaluate(() => {
       const w = window
-      w.__probe = { frames: [], long: 0, scrolls: 0, on: true }
+      const r = document.querySelector('.reader')
+      w.__probe = {
+        frames: [],
+        long: 0,
+        scrolls: 0,
+        on: true,
+        startPage: Math.round(r.scrollLeft / r.clientWidth),
+      }
       let last = performance.now()
       const tick = (n) => {
         w.__probe.frames.push(n - last)
@@ -71,12 +78,11 @@ try {
         for (const e of list.getEntries()) if (e.duration > 50) w.__probe.long++
       })
       w.__probeObserver.observe({ entryTypes: ['longtask'] })
-      const r = document.querySelector('.reader')
       w.__probeScroll = () => w.__probe.scrolls++
       r.addEventListener('scroll', w.__probeScroll, { passive: true })
     })
 
-  const report = async (label, expectPages) => {
+  const report = async (label, maxPages) => {
     const out = await page.evaluate(() => {
       const p = window.__probe
       p.on = false
@@ -93,16 +99,20 @@ try {
         long: p.long,
         page: Math.round(r.scrollLeft / r.clientWidth),
         offBy: Math.round((r.scrollLeft % r.clientWidth) * 10) / 10,
+        startPage: p.startPage,
       }
     })
     const pct = Math.round((out.janky / out.frames) * 100)
+    const moved = out.page - out.startPage
     const bad = []
     if (out.offBy > 2) bad.push(`落点偏了 ${out.offBy}px（没对齐页边界）`)
     if (pct > 10) bad.push(`掉帧 ${pct}%`)
     if (out.long > 0) bad.push(`有 ${out.long} 个长任务`)
-    if (expectPages != null && out.page !== expectPages) bad.push(`应落 ${expectPages} 屏，实际 ${out.page} 屏`)
+    /* 翻了几屏由「一次滑动翻一屏」那条规矩决定，这里只守住上限：
+       一次手势绝不能一口气冲出去好几屏。精确的屏数由 wheel-gesture-check 断言。 */
+    if (moved > maxPages) bad.push(`一口气翻了 ${moved} 屏（上限 ${maxPages}）`)
     console.log(
-      `${bad.length ? '✗' : '✓'} ${label.padEnd(22)} ${String(out.hz).padStart(3)}Hz · 掉帧 ${String(pct).padStart(2)}% · 最差 ${String(out.worst).padStart(2)}ms · 长任务 ${out.long} · 落点 ${out.page} 屏 · 偏 ${out.offBy}px`,
+      `${bad.length ? '✗' : '✓'} ${label.padEnd(22)} ${String(out.hz).padStart(3)}Hz · 掉帧 ${String(pct).padStart(2)}% · 最差 ${String(out.worst).padStart(2)}ms · 长任务 ${out.long} · 翻 ${moved} 屏 · 偏 ${out.offBy}px`,
     )
     if (bad.length) failures.push(`${label}：${bad.join('；')}`)
     return out
@@ -119,7 +129,7 @@ try {
     await page.waitForTimeout(90)
   }
   await page.waitForTimeout(800)
-  await report('滚轮连拨三下', 4)
+  await report('滚轮连拨三下', 1)
 
   await arm()
   for (let i = 0; i < 30; i++) {
@@ -127,17 +137,17 @@ try {
     await page.waitForTimeout(12)
   }
   await page.waitForTimeout(900)
-  await report('触控板细碎滚动', 6)
+  await report('触控板细碎滚动', 1)
 
   await arm()
   await page.keyboard.press('ArrowRight')
   await page.waitForTimeout(700)
-  await report('键盘 →', 7)
+  await report('键盘 →', 1)
 
   await arm()
   await page.keyboard.press('ArrowLeft')
   await page.waitForTimeout(700)
-  await report('键盘 ←', 6)
+  await report('键盘 ←', 1)
 } finally {
   await browser.close()
 }

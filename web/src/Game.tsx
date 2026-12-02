@@ -498,10 +498,12 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
    *  连续调用打断成一段段短动画，看起来一顿一顿的）。这里自己用 rAF 走一段固定 260ms
    *  的 easeOutCubic：时长可预期、连点也顺，而且下一屏翻到哪儿完全可控。 */
   const animRef = useRef<{ raf: number } | null>(null)
-  /** 攒着还没凑够一屏的滚动零头 */
+  /** 攒着还没凑够一屏的滚动零头（只给触控板用） */
   const wheelAccRef = useRef(0)
-  /** 已经凑够、还欠着的整屏数（正数往下，负数往上） */
-  const owedRef = useRef(0)
+  /** 当前这一次连续滑动：at = 最后一次事件时间，done = 这个手势已经翻过一屏了 */
+  const gestureRef = useRef({ at: 0, done: false })
+  /** 权威的当前页——动画途中 scrollLeft 还在半路上，不能拿它当基准 */
+  const pageIdxRef = useRef(0)
 
   const animateTo = useCallback((left: number, done?: () => void) => {
     const el = readerRef.current
@@ -533,21 +535,10 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     (next: number) => {
       const el = readerRef.current
       const idx = Math.max(0, Math.min(pageCount - 1, next))
+      pageIdxRef.current = idx
       setPageIdx(idx)
       if (!el || !el.clientWidth) return
-      animateTo(idx * el.clientWidth, () => {
-        /* 快速连拨时，翻页动画期间照常记账（owedRef），动画收尾在这里把账还上。
-           一次只还一屏，剩下的留给下一次收尾——所以甩得再狠也是连续翻、不会瞬移。 */
-        const debt = owedRef.current
-        if (!debt) return
-        const dir = debt > 0 ? 1 : -1
-        owedRef.current = debt - dir
-        const node = readerRef.current
-        if (!node || !node.clientWidth) return
-        const base = Math.round(node.scrollLeft / node.clientWidth)
-        const target = Math.max(0, Math.min(pageCount - 1, base + dir))
-        if (target !== base) goPage(target)
-      })
+      animateTo(idx * el.clientWidth)
     },
     [animateTo, pageCount],
   )
@@ -571,6 +562,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
       const el = readerRef.current
       if (!el || !el.clientWidth) return
       const idx = Math.round(el.scrollLeft / el.clientWidth)
+      pageIdxRef.current = idx
       setPageIdx((prev) => (prev === idx ? prev : idx))
 
       /* 停手 140ms 后对齐：偏得少于 4px 就认为已经齐了，不做无谓的动画。 */
@@ -602,44 +594,54 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
       animRef.current = null
     }
     setPageIdx(0)
+    pageIdxRef.current = 0
     readerRef.current?.scrollTo({ left: 0 })
   }, [session?.turns.length, opening?.sceneId, projectId])
 
-  /* 鼠标滚轮也是翻页器：每拨一次翻一整屏，而不是把正文推 120px 就停。
-     之前是 `scrollLeft += deltaY`，手一松就停在两屏中间，句子被页边界切断——
-     所以上一版读起来「卡」，其实是落点永远不齐。
-
-     做法是把滚轮当成「攒路费」：累计的滚动量折算成「欠了几个整屏」（owed），
-     欠一屏就翻一屏。这样鼠标一格正好走一屏、触控板慢慢推也能走，而总位移
-     与手实际滚过的距离成比例——不会出现「轻轻一划冲出八屏」的失控感。
-     翻页动画期间照常记账，动画收尾时把欠的账还上（一次最多两屏）。 */
+  /* 鼠标滚轮是翻页器。规矩只有一条：**一次滑动只翻一屏**。
+     鼠标拨一格会发来 1–3 个 wheel 事件，触控板一次滑动能发来几十个——
+     如果按累计量算「欠了几屏」，一次滑动就会被折算成两三屏，翻起来像打滑。
+     所以按「手势」而不是按「距离」记账：
+       · 两个事件间隔 < 200ms 就算同一次滑动；
+       · 同一次滑动里，攒够一屏就翻，翻完这个手势就作废，剩下的事件一概不理；
+       · 停手超过 200ms，下一次事件才算新手势，可以再翻一屏。
+     动画途中来的事件同样作废——那属于同一次手势的余波，不是新的意图。 */
   useEffect(() => {
     const el = readerRef.current
     if (!el) return
-    const MAX_OWED = 2
+    const STEP = 60
+    const GESTURE_GAP = 200
 
     const onWheel = (e: WheelEvent) => {
       if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
       if (el.scrollWidth <= el.clientWidth + 4) return
       e.preventDefault()
 
-      /* 一格鼠标滚轮约 100–120px。把 step 固定成 110，滚一格刚好翻一屏，
-         触控板滚多少就翻多少（成比例），不会因为窗口宽窄忽快忽慢。 */
-      const step = 110
-      wheelAccRef.current += e.deltaY
-      while (Math.abs(wheelAccRef.current) >= step) {
-        const dir = wheelAccRef.current > 0 ? 1 : -1
-        owedRef.current = Math.max(-MAX_OWED, Math.min(MAX_OWED, owedRef.current + dir))
-        wheelAccRef.current -= dir * step
+      const now = performance.now()
+      const g = gestureRef.current
+      if (now - g.at > GESTURE_GAP) {
+        g.done = false
+        wheelAccRef.current = 0
       }
-      if (!owedRef.current) return
-      if (animRef.current) return
+      g.at = now
 
-      const dir = owedRef.current > 0 ? 1 : -1
-      owedRef.current -= dir
+      /* 这次手势已经翻过了：只把钱记着，不再翻。（记着是为了让「一屏半」的
+         长划在松手后不会因为零头没清而卡住——下一次手势开头会清零。） */
+      if (g.done) return
+
+      /* 触控板一格 deltaY 常常只有 2–10，靠累计零头凑够 STEP；
+         鼠标一格 100–120，第一个事件就过线。两边都只翻一屏。 */
+      wheelAccRef.current += e.deltaY
+      if (Math.abs(wheelAccRef.current) < STEP) return
+
+      const dir = wheelAccRef.current > 0 ? 1 : -1
+      wheelAccRef.current = 0
       const base = Math.round(el.scrollLeft / el.clientWidth)
-      const target = Math.max(0, Math.min(pageCount - 1, base + dir))
-      if (target !== base) goPage(target)
+      const from = animRef.current ? pageIdxRef.current : base
+      const target = Math.max(0, Math.min(pageCount - 1, from + dir))
+      if (target === from) return
+      g.done = true
+      goPage(target)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
