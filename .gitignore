@@ -7,3 +7,4 @@ data/settings.json
 _probe/
 _screens/
 .playwright/
+data/prompts.json

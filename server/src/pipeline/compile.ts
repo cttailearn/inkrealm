@@ -25,7 +25,7 @@ import type { Backend } from '../llm/backend.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson, pMap } from '../agents/role.ts'
-import { roleSystem } from '../agents/prompts.ts'
+import { agentSystem } from '../agents/prompts-store.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
 import { adaptPassages } from './adapt.ts'
@@ -247,6 +247,19 @@ function compactAnalysis(a: Analysis) {
   }
 }
 
+/** 把设置里的分批参数收成一份，首编与续编共用，避免两处各写一份常量。 */
+export function levelTuning(settings: Settings): { chaptersPerBatch: number; scenesPerBatch: number; concurrency: number } {
+  const clamp = (v: number, min: number, max: number, fallback: number) => {
+    const n = Math.round(Number(v))
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback
+  }
+  return {
+    chaptersPerBatch: clamp(settings.chaptersPerBatch, 1, 30, 6),
+    scenesPerBatch: clamp(settings.scenesPerBatch, 2, 12, 6),
+    concurrency: clamp(settings.levelConcurrency, 1, 4, 2),
+  }
+}
+
 /** 把整本书切成「这一次要编的那几章」。 */
 function takeChapters(chapters: Chapter[], from: number, to: number): Chapter[] {
   return chapters.slice(Math.max(0, from - 1), Math.min(chapters.length, to))
@@ -276,6 +289,8 @@ async function planLevel(options: {
   runner: Runner
   signal?: AbortSignal
   spend: (trace: { tokens?: number }) => void
+  /** 关卡设计的分批粒度：一次几章、一次最多几场、同时跑几卷 */
+  tuning: { chaptersPerBatch: number; scenesPerBatch: number; concurrency: number }
 }): Promise<LevelOut> {
   const {
     chapters,
@@ -297,7 +312,7 @@ async function planLevel(options: {
 
   const planSlice = async (from: number, to: number, depth: number): Promise<LevelOut> => {
     const slice = chapters.slice(from, to)
-    const sceneHint = Math.max(2, Math.min(6, slice.length))
+    const sceneHint = Math.max(2, Math.min(options.tuning.scenesPerBatch, slice.length))
     const absoluteFrom = chapterOffset + from + 1
     const absoluteTo = chapterOffset + to
     const tag = `第 ${absoluteFrom}–${absoluteTo} 章`
@@ -305,7 +320,7 @@ async function planLevel(options: {
       const res = (await askJson({
         backend,
         agent: 'levelwright',
-        system: roleSystem('levelwright'),
+        system: agentSystem('levelwright'),
         user: JSON.stringify({
           task: 'level',
           title: options.title,
@@ -318,7 +333,7 @@ async function planLevel(options: {
             sceneCount: sceneHint,
             note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
           },
-          chapters: chapterPayload(slice, 1500, Math.min(6, slice.length)),
+          chapters: chapterPayload(slice, 1500, Math.min(options.tuning.chaptersPerBatch, slice.length)),
           analysis: compactAnalysis(analysis),
           genre,
           tone,
@@ -361,7 +376,7 @@ async function planLevel(options: {
   const spans: Array<[number, number]> = []
   for (let from = 0; from < total; from += size) spans.push([from, Math.min(total, from + size)])
 
-  const parts = await pMap(spans, spans.length > 1 ? 2 : 1, ([from, to], i) => {
+  const parts = await pMap(spans, spans.length > 1 ? Math.max(1, options.tuning.concurrency) : 1, ([from, to], i) => {
     if (spans.length > 1) {
       runner.log('levelwright', 'info', `第 ${i + 1}/${spans.length} 卷：第 ${chapterOffset + from + 1}–${chapterOffset + to} 章`)
     }
@@ -425,6 +440,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
   const backend = await makeBackend(options.settings)
   log('compiler', 'info', `接入模型：${backend.label}`)
+  const tuning = levelTuning(options.settings)
 
   const base = {
     title: meta.title,
@@ -439,7 +455,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       const res = await askJson<MetaOut>({
         backend,
         agent: 'compiler',
-        system: roleSystem('compiler'),
+        system: agentSystem('compiler'),
         user: JSON.stringify({ task: 'compiler', ...base, excerpt: opening }),
         coerce: (v) => coerceMeta(v),
         retries: 1,
@@ -465,7 +481,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     const res = await askJson<WorldOut>({
       backend,
       agent: 'worldsmith',
-      system: roleSystem('worldsmith'),
+      system: agentSystem('worldsmith'),
       user: JSON.stringify({
         task: 'world',
         ...base,
@@ -488,7 +504,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     const res = await askJson<Character[]>({
       backend,
       agent: 'castforge',
-      system: roleSystem('castforge'),
+      system: agentSystem('castforge'),
       user: JSON.stringify({
         task: 'cast',
         ...base,
@@ -510,7 +526,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     const res = await askJson<GameLocation[]>({
       backend,
       agent: 'cartographer',
-      system: roleSystem('cartographer'),
+      system: agentSystem('cartographer'),
       user: JSON.stringify({
         task: 'cartographer',
         ...base,
@@ -535,7 +551,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       chapterOffset: 0,
       totalChapters: limit,
       idBase: '',
-      batchCount: Math.max(1, Math.ceil(chapters.length / 6)),
+      batchCount: Math.max(1, Math.ceil(chapters.length / tuning.chaptersPerBatch)),
       batchIndex: 1,
       title: meta.title,
       author: meta.author,
@@ -549,6 +565,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       runner,
       ...(signal ? { signal } : {}),
       spend,
+      tuning,
     })
     chainCanon(merged)
     log('levelwright', 'info', `${merged.acts.length} 幕 / ${merged.scenes.length} 场 / ${merged.endings.length} 个结局`)
@@ -730,6 +747,7 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
   const analysis = analyzeNovel(scopeText)
   const backend = await makeBackend(options.settings)
   log('compiler', 'info', `接入模型：${backend.label}`)
+  const tuning = levelTuning(options.settings)
 
   const idBase = `x${already + 1}_`
   const level = await step('level', 'levelwright', async () => {
@@ -738,7 +756,7 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
       chapterOffset: already,
       totalChapters,
       idBase,
-      batchCount: Math.max(1, Math.ceil(chapters.length / 6)),
+      batchCount: Math.max(1, Math.ceil(chapters.length / tuning.chaptersPerBatch)),
       batchIndex: 1,
       title: meta.title,
       author: meta.author,
@@ -752,6 +770,7 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
       runner,
       ...(signal ? { signal } : {}),
       spend,
+      tuning,
     })
     log('levelwright', 'info', `新增 ${merged.acts.length} 幕 / ${merged.scenes.length} 场`)
     artifact('level', merged.scenes.map((s) => `[${s.actId}] ${s.title} — ${s.objective}`).join('\n'))
@@ -886,7 +905,7 @@ async function validateBlueprint(options: {
   const res = await askJson<Issue[]>({
     backend,
     agent: 'arbiter',
-    system: roleSystem('arbiter'),
+    system: agentSystem('arbiter'),
     user: JSON.stringify({
       task: 'validate',
       scenes: scenes.map((s) => ({ id: s.id, actId: s.actId, title: s.title, participants: s.participants, exits: s.exits, check: s.check })),
@@ -937,7 +956,7 @@ async function enrichScripts(options: {
         const res = await askJson<ScriptPatch>({
           backend,
           agent: 'scriptor',
-          system: roleSystem('scriptor'),
+          system: agentSystem('scriptor'),
           user: JSON.stringify({
             task: 'scriptor',
             scene: { id: scene.id, title: scene.title, summary: scene.summary },

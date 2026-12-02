@@ -8,7 +8,7 @@
 
 import type { Blueprint } from '../../../shared/types.ts'
 import { askJson } from '../agents/role.ts'
-import { roleSystem } from '../agents/prompts.ts'
+import { agentSystem } from '../agents/prompts-store.ts'
 import type { Backend } from '../llm/backend.ts'
 
 export interface EditPair {
@@ -88,7 +88,7 @@ export async function adaptPassages(options: {
   const res = await askJson<EditPair[]>({
     backend,
     agent: 'adapter',
-    system: roleSystem('adapter'),
+    system: agentSystem('adapter'),
     user: JSON.stringify({ task: 'adapt', instruction: adaptation, scenes }),
     coerce: (v) => coerceEdits(v),
     retries: 1,

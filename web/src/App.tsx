@@ -155,7 +155,7 @@ export default function App() {
         <ThemeSwitch />
 
         <button className="btn ghost small" onClick={() => setShowSettings(true)} disabled={!settings}>
-          模型设置
+          设置
         </button>
       </header>
 

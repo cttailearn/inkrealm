@@ -29,8 +29,8 @@ export class BackendError extends Error {}
 /** 自定义 OpenAI 兼容端点的 provider 缓存（同一 baseUrl+model 只建一次） */
 const customCache = new Map<string, { provider: Provider<Api>; model: Model<Api> }>()
 
-function makeCustom(baseUrl: string, modelId: string, label: string): { provider: Provider<Api>; model: Model<Api> } {
-  const key = `${baseUrl}::${modelId}`
+function makeCustom(baseUrl: string, modelId: string, label: string, maxTokens: number): { provider: Provider<Api>; model: Model<Api> } {
+  const key = `${baseUrl}::${modelId}::${maxTokens}`
   const hit = customCache.get(key)
   if (hit) return hit
   const id = `custom-${Buffer.from(key).toString('base64url').slice(-12)}`
@@ -44,7 +44,7 @@ function makeCustom(baseUrl: string, modelId: string, label: string): { provider
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: false,
     contextWindow: 128_000,
-    maxTokens: 32_768,
+    maxTokens,
   } as unknown as Model<Api>
 
   const provider = createProvider({
@@ -94,7 +94,7 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
     const baseUrl = (settings.baseUrl || '').trim()
     if (!baseUrl) throw new BackendError('自定义端点需要填写 Base URL')
     const modelId = (settings.model || '').trim() || 'gpt-4o-mini'
-    const { provider, model } = makeCustom(baseUrl, modelId, preset?.label ?? '自定义端点')
+    const { provider, model } = makeCustom(baseUrl, modelId, preset?.label ?? '自定义端点', settings.maxTokens)
     models.setProvider(provider)
     if (!baseUrl && !apiKey) throw new BackendError('自定义端点需要 API Key')
     return {
@@ -121,10 +121,13 @@ export async function makeBackend(settings: Settings): Promise<Backend> {
     )
   }
 
-  // 允许用自定义 baseUrl 覆盖（代理 / 私有网关）
-  const model = settings.baseUrl
-    ? ({ ...found, baseUrl: settings.baseUrl.trim() } as Model<Api>)
-    : (found as Model<Api>)
+  // 允许用自定义 baseUrl 覆盖（代理 / 私有网关）；输出上限以设置面板为准
+  const patched: Model<Api> = {
+    ...found,
+    ...(settings.baseUrl ? { baseUrl: settings.baseUrl.trim() } : {}),
+    ...(settings.maxTokens ? { maxTokens: settings.maxTokens } : {}),
+  } as Model<Api>
+  const model = patched
 
   return {
     local: false,

@@ -22,7 +22,7 @@ import type {
   WorldBible,
 } from '../../../shared/types.ts'
 import { askJson } from '../agents/role.ts'
-import { roleSystem } from '../agents/prompts.ts'
+import { agentSystem } from '../agents/prompts-store.ts'
 import type { Backend } from '../llm/backend.ts'
 import { coerceBranches } from '../pipeline/coerce.ts'
 import { asRecord, asString, asStringArray } from '../util/json.ts'
@@ -307,7 +307,7 @@ export async function suggestBranches(options: {
   const { value } = await askJson<{ branches: Branch[]; note: string }>({
     backend: options.backend,
     agent: 'branchsmith',
-    system: roleSystem('branchsmith'),
+    system: agentSystem('branchsmith'),
     user: payload,
     coerce: (raw) => {
       const rec = asRecord(raw)

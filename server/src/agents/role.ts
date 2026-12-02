@@ -11,6 +11,7 @@ import type { Api, AssistantMessage, Message, Model } from '@earendil-works/pi-a
 import type { AgentKey, AgentTrace } from '../../../shared/types.ts'
 import { AGENT_NAMES } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
+import { getSettings } from '../llm/settings.ts'
 import { asRecord, parseJsonLoose } from '../util/json.ts'
 
 export class RoleError extends Error {
@@ -54,6 +55,26 @@ function textOf(message: Message): string {
 /** 单次角色调用最长等多久：模型端卡住时不能把整次编译吊死。 */
 const DEFAULT_TIMEOUT_MS = 240_000
 
+/**
+ * 超时时间跟着设置走，但不希望每次调用都读一遍文件。
+ * 两秒缓存：用户在设置面板改完，下一次编译就生效，翻书时不做多余 IO。
+ */
+let cachedTimeout = 0
+let cachedAt = 0
+function configuredTimeoutMs(): number {
+  const now = Date.now()
+  if (now - cachedAt > 2000) {
+    try {
+      const sec = Number(getSettings().timeoutSec)
+      cachedTimeout = Number.isFinite(sec) && sec > 0 ? Math.round(sec * 1000) : 0
+    } catch {
+      cachedTimeout = 0
+    }
+    cachedAt = now
+  }
+  return cachedTimeout || DEFAULT_TIMEOUT_MS
+}
+
 /** 跑一次角色智能体，返回纯文本 + 调用轨迹。 */
 export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
   const started = performance.now()
@@ -79,7 +100,7 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     }
   })
 
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs = options.timeoutMs ?? configuredTimeoutMs()
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true

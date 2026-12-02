@@ -46,6 +46,7 @@ import {
   writeSession,
 } from '../store/projects.ts'
 import { DEFAULT_SETTINGS, getSettings, parseSettingsPatch, publicSettings } from '../llm/settings.ts'
+import { isAgentKey, listPrompts, resetPrompts, savePrompt } from '../agents/prompts-store.ts'
 import { PROVIDER_PRESETS, modelsOf } from '../llm/providers.ts'
 import { exists } from '../util/fsx.ts'
 import { newId, nowIso, truncate } from '../util/misc.ts'
@@ -101,6 +102,30 @@ api.get('/providers', async (c) => {
   )
   return c.json({ providers: list, defaults: DEFAULT_SETTINGS })
 })
+
+/* ─────────────────────────── 智能体提示词 ─────────────────────────── */
+
+api.get('/prompts', (c) => c.json({ prompts: listPrompts() }))
+
+api.post('/prompts/:key', async (c) => {
+  const key = c.req.param('key')
+  if (!isAgentKey(key)) return c.json({ error: `没有这个智能体：${key}` }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as { text?: unknown }
+  try {
+    const prompts = savePrompt(key, typeof body.text === 'string' ? body.text : '')
+    return c.json({ prompts })
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : '保存失败' }, 400)
+  }
+})
+
+api.delete('/prompts/:key', (c) => {
+  const key = c.req.param('key')
+  if (!isAgentKey(key)) return c.json({ error: `没有这个智能体：${key}` }, 404)
+  return c.json({ prompts: resetPrompts(key) })
+})
+
+api.delete('/prompts', (c) => c.json({ prompts: resetPrompts() }))
 
 /* ─────────────────────────── 工程 ─────────────────────────── */
 
@@ -456,7 +481,7 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
 
   // 游玩期不调用任何模型：判定、结算、翻到下一场的原文，全在本地完成
   try {
-    const result = playTurn({ session, bible, blueprint, choiceId })
+    const result = playTurn({ session, bible, blueprint, choiceId, maxTurns: getSettings().maxTurns })
     writeSession(session)
     writeMeta({
       ...meta,

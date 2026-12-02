@@ -197,6 +197,8 @@ a { color: var(--gold); }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
 .gold { color: var(--gold); }
+.jade { color: var(--jade); }
+.small { font-size: 12.4px; }
 .cinnabar { color: var(--cinnabar-ink); }
 .mono { font-family: var(--mono); font-size: 12px; }
 .serif { font-family: var(--serif); }
@@ -1710,4 +1712,100 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
 @media (max-width: 860px) {
   .slice-presets { grid-template-columns: repeat(2, 1fr); }
   .slice-custom { flex-wrap: wrap; }
+}
+
+/* ── 设置面板：分页 ── */
+.settings-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 20px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--sink-2);
+}
+.settings-tab {
+  flex: 1;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  letter-spacing: .04em;
+  transition: .15s;
+}
+.settings-tab:hover { color: var(--ink-dim); }
+.settings-tab.on { background: rgba(211, 168, 106, .16); color: var(--gold); }
+
+/* ── 提示词编辑器 ── */
+.prompt-grid { display: grid; grid-template-columns: 220px 1fr; gap: 16px; align-items: start; }
+.prompt-list { display: flex; flex-direction: column; gap: 2px; max-height: min(56vh, 520px); overflow: auto; padding-right: 4px; }
+.prompt-item {
+  display: block;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-dim);
+  text-align: left;
+  transition: .14s;
+}
+.prompt-item:hover { background: rgba(255, 255, 255, .03); }
+.prompt-item.on { border-color: var(--line-strong); background: rgba(211, 168, 106, .09); color: var(--ink); }
+.pi-name { font-size: 13.2px; display: flex; align-items: center; gap: 6px; }
+.pi-flag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--cinnabar-ink);
+  border: 1px solid rgba(194, 73, 47, .34);
+}
+.pi-blurb { font-size: 11.4px; color: var(--faint); margin-top: 2px; line-height: 1.55; }
+
+.prompt-main { min-width: 0; }
+.prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; flex-wrap: wrap; }
+.prompt-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.prompt-text {
+  width: 100%;
+  min-height: min(42vh, 380px);
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12.4px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+.prompt-default { margin-top: 10px; }
+.pd-head { font-size: 11.6px; color: var(--faint); letter-spacing: .06em; margin-bottom: 6px; }
+.prompt-default pre {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sink-2);
+  font-family: var(--mono);
+  font-size: 11.8px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  color: var(--muted);
+}
+.link-btn {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gold);
+  font-size: 12.2px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.link-btn:disabled { opacity: .5; }
+
+@media (max-width: 900px) {
+  .prompt-grid { grid-template-columns: 1fr; }
+  .prompt-list { flex-direction: row; max-height: none; overflow-x: auto; }
+  .prompt-item { min-width: 150px; }
 }

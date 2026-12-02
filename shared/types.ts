@@ -511,6 +511,32 @@ export interface Settings {
   speed: 'fast' | 'full'
   /** 叙事长度 */
   verbosity: 'brief' | 'normal' | 'rich'
+  /** 关卡设计一次问几章（1–30） */
+  chaptersPerBatch: number
+  /** 一次最多要几场（2–12） */
+  scenesPerBatch: number
+  /** 同时跑几卷（1–4） */
+  levelConcurrency: number
+  /** 单个智能体多久没响应就判超时（秒，30–1800） */
+  timeoutSec: number
+  /** 单次输出上限（token，512–200000） */
+  maxTokens: number
+  /** 一局最多走多少回合（10–5000） */
+  maxTurns: number
+}
+
+/** 设置面板里一个智能体的提示词条目 */
+export interface PromptInfo {
+  key: AgentKey
+  name: string
+  blurb: string
+  /** 这个角色输出的是不是 JSON */
+  json: boolean
+  /** 内置原文 */
+  defaultText: string
+  /** 被改成什么了；没改就是空串 */
+  customText: string
+  edited: boolean
 }
 
 export interface ProviderInfo {

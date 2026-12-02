@@ -69,9 +69,42 @@ await page.goto(base, { waitUntil: 'networkidle' })
 const shelfEmpty = (await page.locator('.project-card').count()) === 0
 await shot(shelfEmpty ? 'library-empty' : 'library')
 
-await page.getByRole('button', { name: /模型设置/ }).first().click()
-await shot('settings')
+await page.getByRole('button', { name: /^设置$/ }).first().click()
+await page.locator('.settings-tabs').waitFor({ timeout: 15000 })
+await shot('settings-model')
+
+// 编译与游玩参数
+await page.getByRole('button', { name: '编译与游玩' }).click()
+await page.waitForTimeout(400)
+await shot('settings-compile')
+
+// 智能体提示词：先清掉历史覆盖，保证每次截图的起点都一样
+await fetch(`${base}/api/prompts`, { method: 'DELETE' })
+
+await page.getByRole('button', { name: '智能体提示词' }).click()
+await page.locator('.prompt-item').first().waitFor({ timeout: 15000 })
+await page.waitForTimeout(400)
+await shot('settings-prompts')
+
+await page.locator('.prompt-item').nth(1).click()
+await page.waitForTimeout(300)
+const box = page.locator('.prompt-text')
+const original = await box.inputValue()
+await box.fill(`${original}\n\n【这一场的规矩】方言只出现在市井人物嘴里。`)
+await page.getByRole('button', { name: '保存提示词' }).click()
+await page.locator('.pi-flag').first().waitFor({ timeout: 15000 })
+await page.waitForTimeout(300)
+await page.getByRole('button', { name: '看内置版本' }).click()
+await page.waitForTimeout(400)
+await box.evaluate((el) => el.scrollTo(0, 0))
+await page.waitForTimeout(250)
+await shot('settings-prompts-default')
+
+// 收尾：把这条改回默认，别给下次截图留下「已改」标记
+await page.getByRole('button', { name: '恢复默认', exact: true }).click()
+await page.waitForTimeout(600)
 await page.keyboard.press('Escape')
+await page.waitForTimeout(300)
 
 // 用 API 建一本演示书，再刷新书架，拿到「有书」的状态
 await page.evaluate(() => fetch('/api/projects/demo', { method: 'POST' }).then((r) => r.json()))

@@ -38,6 +38,8 @@ export interface PlayOptions {
   bible: WorldBible
   blueprint: Blueprint
   choiceId: string
+  /** 一局最多走多少回合；不传用引擎默认值（设置面板里可改） */
+  maxTurns?: number
 }
 
 export interface PlayResult {
@@ -46,7 +48,7 @@ export interface PlayResult {
   ending?: Ending
 }
 
-export function playTurn({ session, bible, blueprint, choiceId }: PlayOptions): PlayResult {
+export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: PlayOptions): PlayResult {
   const prev = session.state
   const before = currentScene(blueprint, prev)
   const branch = findBranch(blueprint, prev, choiceId)
@@ -73,7 +75,7 @@ export function playTurn({ session, bible, blueprint, choiceId }: PlayOptions): 
   state = { ...state, turn }
 
   const choices = branchChoices(blueprint, state)
-  const hit = checkEnding(blueprint, state)
+  const hit = checkEnding(blueprint, state, maxTurns)
   const ending = hit ? hit.ending : undefined
   if (ending) state = { ...state, endingId: ending.id }
 

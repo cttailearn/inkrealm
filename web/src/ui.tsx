@@ -52,6 +52,7 @@ export function Modal({
   footer,
   onClose,
   wide,
+  size,
 }: {
   title: string
   hint?: string
@@ -59,6 +60,8 @@ export function Modal({
   footer?: ReactNode
   onClose: () => void
   wide?: boolean
+  /** 提示词编辑器这类要放长文本的，比 wide 再宽一档 */
+  size?: 'normal' | 'wide' | 'huge'
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -68,9 +71,11 @@ export function Modal({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
+  const width = size === 'huge' ? 'min(1180px, 100%)' : size === 'wide' || wide ? 'min(880px, 100%)' : undefined
+
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog" style={wide ? { width: 'min(880px, 100%)' } : undefined}>
+      <div className="dialog" style={width ? { width } : undefined}>
         <h2>{title}</h2>
         {hint ? <p className="hint">{hint}</p> : null}
         {children}

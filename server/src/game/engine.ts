@@ -253,7 +253,7 @@ export interface EndingHit {
 }
 
 /** 结局判定：数值崩盘 / 危机满 / 走到终幕 / 超时。 */
-export function checkEnding(blueprint: Blueprint, state: GameState): EndingHit | null {
+export function checkEnding(blueprint: Blueprint, state: GameState, maxTurns = MAX_TURNS): EndingHit | null {
   const pick = (kind: Ending['kind'], fallback: string, reason: string): EndingHit | null => {
     const ending = blueprint.endings.find((e) => e.kind === kind) ?? blueprint.endings.find((e) => e.kind === 'neutral') ?? blueprint.endings[0]
     return ending ? { ending, reason } : { ending: { id: 'ending_none', title: fallback, kind, condition: reason, epilogue: reason }, reason }
@@ -283,7 +283,7 @@ export function checkEnding(blueprint: Blueprint, state: GameState): EndingHit |
       return pick('good', '走到最后', '你走完了最后一场')
     }
   }
-  if (state.turn >= MAX_TURNS) return pick('neutral', '到此为止', '故事该收尾了')
+  if (state.turn >= maxTurns) return pick('neutral', '到此为止', '故事该收尾了')
   return null
 }
 

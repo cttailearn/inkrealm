@@ -14,6 +14,30 @@ export const DEFAULT_SETTINGS: Settings = {
   lang: 'zh-CN',
   speed: 'full',
   verbosity: 'normal',
+  chaptersPerBatch: 6,
+  scenesPerBatch: 6,
+  levelConcurrency: 2,
+  timeoutSec: 240,
+  maxTokens: 32768,
+  maxTurns: 240,
+}
+
+export const SETTINGS_BOUNDS = {
+  temperature: [0, 1.5] as [number, number],
+  chaptersPerBatch: [1, 30] as [number, number],
+  scenesPerBatch: [2, 12] as [number, number],
+  levelConcurrency: [1, 4] as [number, number],
+  timeoutSec: [30, 1800] as [number, number],
+  maxTokens: [512, 200_000] as [number, number],
+  maxTurns: [10, 5000] as [number, number],
+}
+
+/** 夹到区间里；不是有限数就回落默认值。 */
+function clampInt(value: unknown, key: keyof typeof SETTINGS_BOUNDS, fallback: number): number {
+  const [min, max] = SETTINGS_BOUNDS[key]
+  const n = Math.round(Number(value))
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
 }
 
 export function getSettings(): Settings {
@@ -22,12 +46,24 @@ export function getSettings(): Settings {
   if (!PROVIDER_PRESETS.some((p) => p.id === merged.provider)) merged.provider = DEFAULT_SETTINGS.provider
   if (!merged.model) merged.model = presetOf(merged.provider)?.defaultModel ?? DEFAULT_SETTINGS.model
   merged.temperature = Math.max(0, Math.min(1.5, Number(merged.temperature) || 0.85))
+  merged.chaptersPerBatch = clampInt(merged.chaptersPerBatch, 'chaptersPerBatch', DEFAULT_SETTINGS.chaptersPerBatch)
+  merged.scenesPerBatch = clampInt(merged.scenesPerBatch, 'scenesPerBatch', DEFAULT_SETTINGS.scenesPerBatch)
+  merged.levelConcurrency = clampInt(merged.levelConcurrency, 'levelConcurrency', DEFAULT_SETTINGS.levelConcurrency)
+  merged.timeoutSec = clampInt(merged.timeoutSec, 'timeoutSec', DEFAULT_SETTINGS.timeoutSec)
+  merged.maxTokens = clampInt(merged.maxTokens, 'maxTokens', DEFAULT_SETTINGS.maxTokens)
+  merged.maxTurns = clampInt(merged.maxTurns, 'maxTurns', DEFAULT_SETTINGS.maxTurns)
   return merged
 }
 
 export function saveSettings(patch: Partial<Settings>): Settings {
   const next: Settings = { ...getSettings(), ...patch }
   next.temperature = Math.max(0, Math.min(1.5, Number(next.temperature) || 0.85))
+  next.chaptersPerBatch = clampInt(next.chaptersPerBatch, 'chaptersPerBatch', DEFAULT_SETTINGS.chaptersPerBatch)
+  next.scenesPerBatch = clampInt(next.scenesPerBatch, 'scenesPerBatch', DEFAULT_SETTINGS.scenesPerBatch)
+  next.levelConcurrency = clampInt(next.levelConcurrency, 'levelConcurrency', DEFAULT_SETTINGS.levelConcurrency)
+  next.timeoutSec = clampInt(next.timeoutSec, 'timeoutSec', DEFAULT_SETTINGS.timeoutSec)
+  next.maxTokens = clampInt(next.maxTokens, 'maxTokens', DEFAULT_SETTINGS.maxTokens)
+  next.maxTurns = clampInt(next.maxTurns, 'maxTurns', DEFAULT_SETTINGS.maxTurns)
   writeJson(SETTINGS_FILE, next)
   return next
 }
@@ -43,6 +79,10 @@ export function parseSettingsPatch(patch: Partial<Settings>): Settings {
   if (patch.lang === 'zh-CN' || patch.lang === 'en') clean.lang = patch.lang
   if (patch.speed === 'fast' || patch.speed === 'full') clean.speed = patch.speed
   if (patch.verbosity === 'brief' || patch.verbosity === 'normal' || patch.verbosity === 'rich') clean.verbosity = patch.verbosity
+  for (const key of ['chaptersPerBatch', 'scenesPerBatch', 'levelConcurrency', 'timeoutSec', 'maxTokens', 'maxTurns'] as const) {
+    const value = patch[key]
+    if (typeof value === 'number' && Number.isFinite(value)) clean[key] = clampInt(value, key, DEFAULT_SETTINGS[key])
+  }
   return saveSettings(clean)
 }
 
