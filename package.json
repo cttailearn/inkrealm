@@ -21,7 +21,8 @@
     "live": "node scripts/live.mjs",
     "check:editor": "node scripts/editor-check.mjs",
     "check:import": "node scripts/import-check.mjs",
-    "check:storage": "node scripts/storage-check.mjs"
+    "check:storage": "node scripts/storage-check.mjs",
+    "check:extend": "node scripts/extend-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

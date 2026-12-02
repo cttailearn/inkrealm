@@ -20,7 +20,8 @@ import type {
   Settings,
   TurnResponse,
 } from '../../../shared/types.ts'
-import { runCompile } from '../pipeline/compile.ts'
+import { runCompile, extendCompile } from '../pipeline/compile.ts'
+import { splitNovel } from '../pipeline/chapters.ts'
 import { PlayError, playTurn } from '../game/play.ts'
 import { branchChoices, initState } from '../game/engine.ts'
 import { makeBackend } from '../llm/backend.ts'
@@ -205,12 +206,34 @@ api.delete('/projects/:id', (c) => {
 
 /* ─────────────────────────── 编译 ─────────────────────────── */
 
+/**
+ * 章节目录：只切章，不调用任何模型。
+ * 建工程后先看一眼全书有多长，好决定「这次先编多少章」。
+ */
+api.get('/projects/:id/outline', (c) => {
+  const id = c.req.param('id')
+  const meta = readMeta(id)
+  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const text = readNovel(id)
+  if (!text.trim()) return c.json({ error: '原文为空' }, 400)
+  const chapters = splitNovel(text)
+  return c.json({
+    total: chapters.length,
+    /** 已编到第几章（续编从这里往下接） */
+    done: meta.coverage?.to ?? 0,
+    chapters: chapters.map((ch) => ({ index: ch.index, title: ch.title, chars: ch.text.replace(/\s+/g, '').length })),
+  })
+})
+
 api.get('/projects/:id/compile', async (c) => {
   const id = c.req.param('id')
   const meta = readMeta(id)
   if (!meta) return c.json({ error: '工程不存在' }, 404)
   const text = readNovel(id)
   if (!text.trim()) return c.json({ error: '原文为空' }, 400)
+
+  const limit = Number.parseInt(c.req.query('chapters') ?? '', 10)
+  const chapters = Number.isFinite(limit) && limit > 0 ? limit : undefined
 
   writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined })
   const settings = getSettings()
@@ -227,11 +250,63 @@ api.get('/projects/:id/compile', async (c) => {
         settings,
         emit,
         signal: c.req.raw.signal,
+        ...(chapters ? { chapters } : {}),
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
       writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
+      emit({ type: 'error', message })
+    } finally {
+      activeCompiles.delete(id)
+    }
+    await stream.writeSSE({ data: '[done]' }).catch(() => {})
+  })
+})
+
+/**
+ * 续编：把后面的章节接到已有蓝图上。
+ *
+ * 与首次编译分开，是因为规则不同：续编只追加，绝不重写已经编好的场景。
+ */
+api.get('/projects/:id/extend', async (c) => {
+  const id = c.req.param('id')
+  const meta = readMeta(id)
+  if (!meta) return c.json({ error: '工程不存在' }, 404)
+  const text = readNovel(id)
+  if (!text.trim()) return c.json({ error: '原文为空' }, 400)
+  const blueprint = readBlueprint(id)
+  if (!blueprint) return c.json({ error: '这本书还没有编译过，没法续编。' }, 400)
+
+  const limit = Number.parseInt(c.req.query('chapters') ?? '', 10)
+  const chapters = Number.isFinite(limit) && limit > 0 ? limit : undefined
+  const already = meta.coverage?.to ?? 0
+  const total = meta.coverage?.total ?? 0
+  if (total && already >= total) {
+    return c.json({ error: '全书已经都编进去了，没有新的章节可以续编。' }, 400)
+  }
+
+  writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined })
+  const settings = getSettings()
+  activeCompiles.add(id)
+
+  return streamSSE(c, async (stream) => {
+    const emit = (event: CompileEvent) => {
+      void stream.writeSSE({ data: JSON.stringify(event) }).catch(() => {})
+    }
+    try {
+      await extendCompile({
+        meta,
+        text,
+        settings,
+        emit,
+        signal: c.req.raw.signal,
+        ...(chapters ? { chapters } : {}),
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      const fresh = readMeta(id) ?? meta
+      writeMeta({ ...fresh, status: 'ready', error: undefined, updatedAt: nowIso() })
       emit({ type: 'error', message })
     } finally {
       activeCompiles.delete(id)

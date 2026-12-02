@@ -277,7 +277,9 @@ export function checkEnding(blueprint: Blueprint, state: GameState): EndingHit |
   const lastAct = blueprint.acts[blueprint.acts.length - 1]
   if (lastAct) {
     const lastScene = blueprint.scenes.filter((s) => s.actId === lastAct.id).pop()
-    if (lastScene && lastScene.id === state.sceneId && state.turn >= 4) {
+    /* 半本书：走到末尾只是「读到这儿」，不判通关——续编之后还能接着读 */
+    const partial = typeof blueprint.coverage?.total === 'number' && blueprint.coverage.to < blueprint.coverage.total
+    if (lastScene && lastScene.id === state.sceneId && state.turn >= 4 && !partial) {
       return pick('good', '走到最后', '你走完了最后一场')
     }
   }

@@ -29,6 +29,8 @@ interface Props {
   projectId: string
   onBack: () => void
   onEdit?: () => void
+  /** 把还没编的章节接到这本书后面 */
+  onExtend?: () => void
   /** 指定要续玩的存档；不传则续最近一份 */
   saveId?: string
 }
@@ -213,7 +215,7 @@ function EndingCard({ ending }: { ending: Ending }) {
   )
 }
 
-export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
+export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null)
   const [bible, setBible] = useState<WorldBible | null>(null)
   const [blueprint, setBlueprint] = useState<Blueprint | null>(null)
@@ -1004,6 +1006,19 @@ export default function Game({ projectId, onBack, onEdit, saveId }: Props) {
                   回到书架
                 </button>
               </div>
+              {meta?.coverage && meta.coverage.to < meta.coverage.total ? (
+                <div className="extend-note" style={{ marginTop: 10 }}>
+                  <div className="muted small">
+                    这本书编到第 {meta.coverage.to} 章（全书 {meta.coverage.total} 章），后面还有{' '}
+                    {meta.coverage.total - meta.coverage.to} 章没有编。
+                  </div>
+                  {onExtend ? (
+                    <button type="button" className="btn small" style={{ marginTop: 6 }} onClick={onExtend}>
+                      续编后续章节
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               {onEdit ? (
                 <button type="button" className="btn ghost small" style={{ width: '100%', marginTop: 8 }} onClick={onEdit}>
                   编辑这一本的选项

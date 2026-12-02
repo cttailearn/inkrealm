@@ -3,7 +3,7 @@ import type { ProjectMeta, ProviderInfo } from '../../shared/types.ts'
 import { del, getJson, postJson } from './api.ts'
 import type { SettingsPayload } from './kinds.ts'
 import Library from './Library.tsx'
-import Compile from './Compile.tsx'
+import Compile, { type CompileMode } from './Compile.tsx'
 import Game from './Game.tsx'
 import Editor from './Editor.tsx'
 import SettingsPanel from './SettingsPanel.tsx'
@@ -11,7 +11,7 @@ import ThemeSwitch from './ThemeSwitch.tsx'
 
 type View =
   | { name: 'library' }
-  | { name: 'compile'; project: ProjectMeta }
+  | { name: 'compile'; project: ProjectMeta; mode?: CompileMode }
   | { name: 'game'; project: ProjectMeta; saveId?: string }
   | { name: 'editor'; project: ProjectMeta }
 
@@ -95,6 +95,12 @@ export default function App() {
     setView({ name: 'editor', project })
   }, [])
 
+  /** 续编：只追加后面的章节，已经编好的正文与选项保持原样。 */
+  const extendProject = useCallback((project: ProjectMeta) => {
+    setCompileStage('running')
+    setView({ name: 'compile', project, mode: 'extend' })
+  }, [])
+
   const isGame = view.name === 'game'
   const providerName =
     providers.find((p) => p.id === settings?.settings.provider)?.name ?? settings?.settings.provider ?? ''
@@ -126,7 +132,9 @@ export default function App() {
                     ? '已就绪'
                     : compileStage === 'error'
                       ? '编译中断'
-                      : '编译中'}
+                      : view.mode === 'extend'
+                        ? '续编中'
+                        : '编译中'}
             </span>
           </div>
         ) : null}
@@ -157,6 +165,7 @@ export default function App() {
             projects={projects}
             onOpen={openProject}
             onEdit={openEditor}
+            onExtend={extendProject}
             onRestart={(p) => void restartProject(p)}
             onDelete={removeProject}
             onRefresh={refreshProjects}
@@ -165,6 +174,7 @@ export default function App() {
           <Compile
             projectId={view.project.id}
             title={view.project.title}
+            mode={view.mode ?? 'compile'}
             onPlay={(meta) => {
               void refreshProjects()
               setView({ name: 'game', project: meta })
@@ -181,7 +191,13 @@ export default function App() {
             onPlay={() => setView({ name: 'game', project: view.project })}
           />
         ) : (
-          <Game projectId={view.project.id} onBack={toLibrary} onEdit={() => openEditor(view.project)} saveId={view.saveId} />
+          <Game
+            projectId={view.project.id}
+            onBack={toLibrary}
+            onEdit={() => openEditor(view.project)}
+            onExtend={() => extendProject(view.project)}
+            saveId={view.saveId}
+          />
         )}
       </div>
 

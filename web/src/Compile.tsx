@@ -3,29 +3,58 @@ import type { CompileEvent, CompileLogEntry, CompileState, CompileStep, ProjectM
 import { AGENT_NAMES, STEP_LABELS } from '../../shared/types.ts'
 import { getJson, sseStream } from './api.ts'
 
+export type CompileMode = 'compile' | 'extend'
+
 interface Props {
   projectId: string
   title: string
+  /** compile = 从零编译；extend = 把后面的章节接到已有蓝图上 */
+  mode?: CompileMode
   onPlay: (meta: ProjectMeta) => void
   onBack: () => void
   onChanged: () => void
   onStage?: (stage: 'running' | 'ready' | 'error') => void
 }
 
-const STEP_ORDER = ['ingest', 'chapters', 'tone', 'world', 'cast', 'plot', 'level', 'validate', 'assemble']
+interface Outline {
+  total: number
+  done: number
+  chapters: { index: number; title: string; chars: number }[]
+}
 
-function fallbackSteps(): CompileStep[] {
-  return STEP_ORDER.map((id) => ({
+const STEP_ORDER = [
+  'ingest',
+  'chapters',
+  'tone',
+  'world',
+  'cast',
+  'plot',
+  'level',
+  'passage',
+  'adapt',
+  'script',
+  'validate',
+  'assemble',
+]
+
+const EXTEND_ORDER = ['chapters', 'level', 'passage', 'adapt', 'script', 'validate', 'assemble']
+
+function fallbackSteps(ids: string[], agent = 'compiler'): CompileStep[] {
+  return ids.map((id) => ({
     id,
     label: STEP_LABELS[id] ?? id,
-    agent: 'compiler',
+    agent: agent as CompileStep['agent'],
     desc: '',
     status: 'pending',
   }))
 }
 
-export default function Compile({ projectId, title, onPlay, onBack, onChanged, onStage }: Props) {
+/** 长书默认先编这么多章，剩下的以后续编。 */
+const FIRST_SLICE = 30
+
+export default function Compile({ projectId, title, mode = 'compile', onPlay, onBack, onChanged, onStage }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null)
+  const [outline, setOutline] = useState<Outline | null>(null)
   const [state, setState] = useState<CompileState | null>(null)
   const [logs, setLogs] = useState<CompileLogEntry[]>([])
   const [artifact, setArtifact] = useState<{ name: string; preview: string } | null>(null)
@@ -33,6 +62,10 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [elapsed, setElapsed] = useState(0)
+  /** null = 还在等目录；否则是这次要编到第几章 */
+  const [limit, setLimit] = useState<number | null>(null)
+  /** 选章面板：长书一上来不直接烧 token，先问「这次编到第几章」 */
+  const [picking, setPicking] = useState(false)
 
   const logRef = useRef<HTMLDivElement>(null)
   const startedAt = useRef(0)
@@ -40,16 +73,39 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
 
   useEffect(() => {
     let alive = true
-    void getJson<{ project: ProjectMeta }>(`/api/projects/${projectId}`)
-      .then((res) => alive && setMeta(res.project))
-      .catch(() => {})
+    void (async () => {
+      try {
+        const [p, o] = await Promise.all([
+          getJson<{ project: ProjectMeta }>(`/api/projects/${projectId}`),
+          getJson<Outline>(`/api/projects/${projectId}/outline`),
+        ])
+        if (!alive) return
+        setMeta(p.project)
+        setOutline(o)
+        /* 已经编过一部分：续编默认一次接多少章 */
+        const from = mode === 'extend' ? (p.project.coverage?.to ?? 0) : 0
+        const rest = o.total - from
+        const guess = Math.min(o.total, from + Math.max(FIRST_SLICE, Math.min(rest, FIRST_SLICE)))
+        setLimit(guess)
+        /* 书不长、也不是续编：直接开跑，别让用户多点一次 */
+        if (o.total <= FIRST_SLICE && mode === 'compile') {
+          started.current = false
+        } else {
+          setPicking(true)
+        }
+      } catch {
+        if (alive) setLimit(null)
+      }
+    })()
     return () => {
       alive = false
     }
-  }, [projectId])
+  }, [projectId, mode])
 
   useEffect(() => {
     if (started.current) return
+    if (picking) return
+    if (limit === null) return
     started.current = true
     setLogs([])
     setState(null)
@@ -64,9 +120,14 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
       if (!cancelled) setElapsed(Date.now() - startedAt.current)
     }, 500)
 
+    const url =
+      mode === 'extend'
+        ? `/api/projects/${projectId}/extend?chapters=${limit}`
+        : `/api/projects/${projectId}/compile${limit && outline && limit < outline.total ? `?chapters=${limit}` : ''}`
+
     ;(async () => {
       try {
-        for await (const raw of sseStream(`/api/projects/${projectId}/compile`)) {
+        for await (const raw of sseStream(url)) {
           if (cancelled) break
           const ev = raw as unknown as CompileEvent
           if (ev.type === 'state') setState(ev.state)
@@ -98,7 +159,7 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [projectId, attempt, onChanged, onStage])
+  }, [projectId, attempt, limit, picking, mode, outline, onChanged, onStage])
 
   useEffect(() => {
     const el = logRef.current
@@ -107,9 +168,10 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
 
   const steps: CompileStep[] = useMemo(() => {
     const live = state?.steps ?? []
-    if (live.length === 0) return fallbackSteps()
+    const ids = mode === 'extend' ? EXTEND_ORDER : STEP_ORDER
+    if (live.length === 0) return fallbackSteps(ids)
     return live
-  }, [state])
+  }, [state, mode])
 
   const progress = useMemo(() => {
     if (done) return 100
@@ -121,6 +183,16 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
   const running = steps.find((s) => s.status === 'running')
   const failed = steps.find((s) => s.status === 'error')
   const chars = meta?.stats.sourceChars ?? 0
+  const total = outline?.total ?? 0
+  const from = mode === 'extend' ? (meta?.coverage?.to ?? 0) : 0
+  const remaining = outline ? outline.chapters.slice(from) : []
+  const restChars = remaining.reduce((n, c) => n + c.chars, 0)
+
+  const rangeLabel = () => {
+    if (!outline) return ''
+    const to = limit ?? total
+    return mode === 'extend' ? `续编第 ${from + 1}–${to} 章` : `编译第 1–${to} 章`
+  }
 
   return (
     <div className="page" style={{ maxWidth: 1160 }}>
@@ -132,7 +204,15 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
           <h1>{title}</h1>
           <div className="sub">
             {meta ? `${meta.author} · 原文 ${chars.toLocaleString()} 字 · ` : ''}
-            {done ? '编译完成' : error ? '编译中断' : `正在编译 · ${(elapsed / 1000).toFixed(1)}s`}
+            {done
+              ? mode === 'extend'
+                ? '续编完成'
+                : '编译完成'
+              : error
+                ? '编译中断'
+                : picking
+                  ? '还没开始'
+                  : `${mode === 'extend' ? '正在续编' : '正在编译'} · ${(elapsed / 1000).toFixed(1)}s`}
           </div>
         </div>
         <span style={{ flex: 1 }} />
@@ -146,119 +226,262 @@ export default function Compile({ projectId, title, onPlay, onBack, onChanged, o
         </button>
       </div>
 
-      <div className="progress-track" style={{ marginBottom: 10 }}>
-        <div className="progress-fill" style={{ width: `${progress}%` }} />
-      </div>
-      <div className="faint" style={{ fontSize: 11.5, display: 'flex', gap: 14 }}>
-        <span>{progress}%</span>
-        <span>
-          {finishedSteps}/{steps.length} 步完成
-        </span>
-        {running ? <span className="gold">· {running.label}进行中</span> : null}
-        {!done && !error ? <span>· 每一步都是一次真实的智能体调用</span> : null}
-      </div>
+      {picking ? (
+        <SlicePicker
+          mode={mode}
+          total={total}
+          outline={outline}
+          limit={limit ?? total}
+          chars={restChars}
+          onChange={setLimit}
+          onStart={() => setPicking(false)}
+          onBack={onBack}
+        />
+      ) : null}
 
-      <div className="compile-grid">
-        <div className="card steps">
-          {steps.map((s, i) => {
-            const ms = s.startedAt && s.endedAt ? s.endedAt - s.startedAt : 0
-            return (
-              <div key={s.id} className={`step ${s.status}`}>
-                <span className="mark">
-                  {s.status === 'done' ? '✓' : s.status === 'error' ? '×' : s.status === 'running' ? '·' : i + 1}
-                </span>
-                <div>
-                  <div className="name">{s.label}</div>
-                  <div className="desc">{s.desc || STEP_HINT[s.id] || ''}</div>
-                </div>
-                <div className="meta">
-                  {ms <= 0 ? '' : ms < 950 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`}
-                </div>
-              </div>
-            )
-          })}
-        </div>
+      {!picking ? (
+        <>
+          <div className="progress-track" style={{ marginBottom: 10 }}>
+            <div className="progress-fill" style={{ width: `${progress}%` }} />
+          </div>
+          <div className="faint" style={{ fontSize: 11.5, display: 'flex', gap: 14 }}>
+            <span>{progress}%</span>
+            <span>
+              {finishedSteps}/{steps.length} 步完成
+            </span>
+            {outline ? <span className="gold">· {rangeLabel()}</span> : null}
+            {running ? <span className="gold">· {running.label}进行中</span> : null}
+            {!done && !error ? <span>· 每一步都是一次真实的智能体调用</span> : null}
+          </div>
 
-        <div className="card log-panel">
-          <div className="log-head">
-            <span className="status-dot compiling" />
-            <span>编译实况</span>
-            <span style={{ flex: 1 }} />
-            <span className="faint">{logs.length} 条</span>
-          </div>
-          <div className="log-body" ref={logRef}>
-            {logs.length === 0 ? (
-              <div className="faint" style={{ fontSize: 12.5 }}>
-                正在唤醒编译总控…
+          <div className="compile-grid">
+            <div className="card steps">
+              {steps.map((s, i) => {
+                const ms = s.startedAt && s.endedAt ? s.endedAt - s.startedAt : 0
+                return (
+                  <div key={s.id} className={`step ${s.status}`}>
+                    <span className="mark">
+                      {s.status === 'done' ? '✓' : s.status === 'error' ? '×' : s.status === 'running' ? '·' : i + 1}
+                    </span>
+                    <div>
+                      <div className="name">{s.label}</div>
+                      <div className="desc">{s.desc || STEP_HINT[s.id] || ''}</div>
+                    </div>
+                    <div className="meta">
+                      {ms <= 0 ? '' : ms < 950 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+
+            <div className="card log-panel">
+              <div className="log-head">
+                <span className="status-dot compiling" />
+                <span>编译实况</span>
+                <span style={{ flex: 1 }} />
+                <span className="faint">{logs.length} 条</span>
               </div>
-            ) : (
-              logs.map((l, i) => (
-                <div key={i} className={`log-line ${l.level === 'artifact' ? 'artifact' : l.level}`}>
-                  <span className="who">{AGENT_NAMES[l.agent] ?? l.agent}</span>
-                  <span className="txt">{l.text}</span>
+              <div className="log-body" ref={logRef}>
+                {logs.length === 0 ? (
+                  <div className="faint" style={{ fontSize: 12.5 }}>
+                    正在唤醒编译总控…
+                  </div>
+                ) : (
+                  logs.map((l, i) => (
+                    <div key={i} className={`log-line ${l.level === 'artifact' ? 'artifact' : l.level}`}>
+                      <span className="who">{AGENT_NAMES[l.agent] ?? l.agent}</span>
+                      <span className="txt">{l.text}</span>
+                    </div>
+                  ))
+                )}
+                {error ? (
+                  <div className="log-line error">
+                    <span className="who">中断</span>
+                    <span className="txt">{error}</span>
+                  </div>
+                ) : null}
+              </div>
+              {artifact ? (
+                <div className="artifact-preview">
+                  <h4>{artifact.name}</h4>
+                  <pre>{artifact.preview}</pre>
                 </div>
-              ))
-            )}
-            {error ? <div className="log-line error"><span className="who">中断</span><span className="txt">{error}</span></div> : null}
+              ) : null}
+            </div>
           </div>
-          {artifact ? (
-            <div className="artifact-preview">
-              <h4>{artifact.name}</h4>
-              <pre>{artifact.preview}</pre>
+
+          {done ? (
+            <DonePanel
+              meta={done}
+              mode={mode}
+              onPlay={() => onPlay(done)}
+              onExtend={() => {
+                started.current = false
+                setDone(null)
+                setError('')
+                setLogs([])
+                setState(null)
+                setPicking(true)
+                setAttempt((n) => n + 1)
+              }}
+            />
+          ) : null}
+
+          {error && !done ? (
+            <div className="card" style={{ marginTop: 18, padding: 18 }}>
+              <div style={{ fontSize: 13.5, marginBottom: 10 }}>
+                编译停在了「{failed?.label ?? '未知步骤'}」。可以重试——已经写下的中间产物不会丢失。
+              </div>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    started.current = false
+                    setAttempt((n) => n + 1)
+                  }}
+                >
+                  重试这一步
+                </button>
+                <button
+                  className="btn ghost"
+                  onClick={() => {
+                    started.current = false
+                    setPicking(true)
+                  }}
+                >
+                  改一下范围
+                </button>
+              </div>
             </div>
           ) : null}
-        </div>
-      </div>
-
-      {done ? <DonePanel meta={done} onPlay={() => onPlay(done)} /> : null}
-      {error && !done ? (
-        <div className="card" style={{ marginTop: 18, padding: 18 }}>
-          <div style={{ fontSize: 13.5, marginBottom: 10 }}>
-            编译停在了「{failed?.label ?? '未知步骤'}」。可以重试——已经写下的中间产物不会丢失。
-          </div>
-          <button
-            className="btn primary"
-            onClick={() => {
-              started.current = false
-              setAttempt((n) => n + 1)
-            }}
-          >
-            重新编译
-          </button>
-        </div>
+        </>
       ) : null}
     </div>
   )
 }
 
-const STEP_HINT: Record<string, string> = {
-  ingest: '读入原文，去噪、计数',
-  chapters: '按标题或篇幅切成章节',
-  tone: '判断题材、基调与主题',
-  world: '立地理、势力、规则与冲突',
-  cast: '为每个角色铸一张人物卡',
-  plot: '把剧情测绘成场景与出口',
-  level: '设计数值、时钟与结局条件',
-  validate: '检查死路、悬空引用与因果',
-  assemble: '装订世界圣经与游戏蓝图',
+/** 先编多少章：长书不该一上来就把整本烧进去。 */
+function SlicePicker({
+  mode,
+  total,
+  outline,
+  limit,
+  chars,
+  onChange,
+  onStart,
+  onBack,
+}: {
+  mode: CompileMode
+  total: number
+  outline: Outline | null
+  limit: number
+  chars: number
+  onChange: (n: number) => void
+  onStart: () => void
+  onBack: () => void
+}) {
+  const from = mode === 'extend' ? (outline?.done ?? 0) : 0
+  const rest = Math.max(0, total - from)
+  const stage = limit - from
+  const presets = [Math.min(total, from + 12), Math.min(total, from + 30), Math.min(total, from + 60), total]
+    .filter((n, i, arr) => n > from && arr.indexOf(n) === i)
+  const allAtOnce = from + stage >= total
+
+  return (
+    <div className="card slice-card">
+      <div className="eyebrow">{mode === 'extend' ? '继续往下编' : '这次编到哪里'}</div>
+      <h2>
+        {mode === 'extend'
+          ? `已经编到第 ${from} 章，全书 ${total} 章`
+          : `全书 ${total} 章，可以先编一段`}
+      </h2>
+      <p className="faint">
+        编译只做一次，做完就落盘。这次没编到的章节，之后可以在书架或游玩页点「续编后续章节」接上——
+        <b>续编只追加新的场景，已经读过的正文与选项一个字都不会改</b>。
+      </p>
+
+      <div className="slice-presets">
+        {presets.map((n) => (
+          <button
+            key={n}
+            className={`slice-preset ${n === limit ? 'on' : ''}`}
+            onClick={() => onChange(n)}
+          >
+            <b>{n >= total ? '全部' : `前 ${n} 章`}</b>
+            <span>{n >= total ? `${total} 章` : `${n - from} 章`}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="slice-custom">
+        <span className="faint">编到第</span>
+        <input
+          className="input tiny"
+          type="number"
+          min={from + 1}
+          max={total}
+          value={limit}
+          onChange={(e) => {
+            const n = Number.parseInt(e.target.value, 10)
+            if (Number.isFinite(n)) onChange(Math.min(total, Math.max(from + 1, n)))
+          }}
+        />
+        <span className="faint">章</span>
+        <span style={{ flex: 1 }} />
+        <span className="faint">
+          本次 {stage} 章 · 约 {Math.round((chars / Math.max(1, rest)) * stage).toLocaleString()} 字
+        </span>
+      </div>
+
+      <div className="slice-foot">
+        {allAtOnce ? (
+          <span className="faint">
+            全书一次编完。长书会分卷并发，耗时与 token 都更多。
+          </span>
+        ) : (
+          <span className="faint">建议先编 30 章：够读出世界与人物，也够看清味道。剩下的随时能续。</span>
+        )}
+        <span style={{ flex: 1 }} />
+        <button className="btn ghost" onClick={onBack}>
+          返回书架
+        </button>
+        <button className="btn primary" onClick={onStart}>
+          {mode === 'extend' ? `续编第 ${from + 1}–${limit} 章` : `编译第 1–${limit} 章`}
+        </button>
+      </div>
+    </div>
+  )
 }
 
-function DonePanel({ meta, onPlay }: { meta: ProjectMeta; onPlay: () => void }) {
+function DonePanel({
+  meta,
+  mode,
+  onPlay,
+  onExtend,
+}: {
+  meta: ProjectMeta
+  mode: CompileMode
+  onPlay: () => void
+  onExtend: () => void
+}) {
+  const cov = meta.coverage
+  const partial = cov ? cov.to < cov.total : false
   const stats: { k: string; v: number | string }[] = [
-    { k: '章节', v: meta.stats.chapters },
+    { k: '章节', v: cov ? `${cov.to} / ${cov.total}` : meta.stats.chapters },
     { k: '场景', v: meta.stats.scenes },
     { k: '人物', v: meta.stats.characters },
     { k: '原文', v: `${meta.stats.sourceChars.toLocaleString()} 字` },
   ]
   return (
-    <div className="card" style={{ marginTop: 18, padding: 20, display: 'flex', gap: 24, alignItems: 'center', flexWrap: 'wrap' }}>
+    <div className="card done-panel">
       <div style={{ flex: 1, minWidth: 260 }}>
-        <div className="gold" style={{ fontSize: 11, letterSpacing: 2.6, textTransform: 'uppercase' }}>
-          Compiled
-        </div>
-        <div style={{ fontFamily: 'var(--serif)', fontSize: 20, margin: '6px 0 4px' }}>{meta.logline || '世界已经成形。'}</div>
+        <div className="eyebrow">{mode === 'extend' ? 'Extended' : 'Compiled'}</div>
+        <div className="done-line">{meta.logline || '世界已经成形。'}</div>
         <div className="faint" style={{ fontSize: 12.5 }}>
-          世界圣经与游戏蓝图已落盘。接下来，你说的每一句话都会被认真对待。
+          {partial
+            ? `这次编到第 ${cov!.to} 章，后面还有 ${cov!.total - cov!.to} 章没有编。先玩着，想往下读随时点「续编后续章节」。`
+            : '世界圣经与游戏蓝图已落盘。接下来，你说的每一句话都会被认真对待。'}
         </div>
       </div>
       <div style={{ display: 'flex', gap: 22 }}>
@@ -271,9 +494,29 @@ function DonePanel({ meta, onPlay }: { meta: ProjectMeta; onPlay: () => void }) 
           </div>
         ))}
       </div>
+      {partial ? (
+        <button className="btn" onClick={onExtend}>
+          续编后续章节
+        </button>
+      ) : null}
       <button className="btn primary" onClick={onPlay}>
         开始游玩
       </button>
     </div>
   )
+}
+
+const STEP_HINT: Record<string, string> = {
+  ingest: '读入原文，去噪、计数',
+  chapters: '按标题或篇幅切成章节',
+  tone: '判断题材、基调与主题',
+  world: '立地理、势力、规则与冲突',
+  cast: '为每个角色铸一张人物卡',
+  plot: '把剧情测绘成场景与出口',
+  level: '设计数值、时钟与结局条件',
+  passage: '把原文段落原样装进每一场',
+  adapt: '只在你要求的地方就地改原文',
+  script: '把原文拆成旁白与台词',
+  validate: '检查死路、悬空引用与因果',
+  assemble: '装订世界圣经与游戏蓝图',
 }

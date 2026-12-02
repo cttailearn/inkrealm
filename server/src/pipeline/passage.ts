@@ -20,6 +20,13 @@ export interface PassageStats {
   emptyScenes: string[]
 }
 
+export interface PassageOptions {
+  /** 只给这几场装原文（续编时只处理新加的场景，老场景一个字都不动） */
+  sceneIds?: string[]
+  /** chapters[0] 在全书里的绝对章号减一：续编时 chapters 是切片，章号仍是全书章号 */
+  chapterOffset?: number
+}
+
 /**
  * 把原文里的对白抽出来：说话人 + 原句，句子一字不改。
  *
@@ -85,6 +92,7 @@ export function attachPassages(
   blueprint: Blueprint,
   chapters: Chapter[],
   characters: Character[],
+  options: PassageOptions = {},
 ): PassageStats {
   const player = characters.find((c) => c.role === 'player')
   const playerName = player?.name ?? ''
@@ -96,6 +104,10 @@ export function attachPassages(
     }
   }
 
+  /* 续编：chapters 是书的后半段切片，章号要还原成全书章号 */
+  const offset = Math.max(0, options.chapterOffset ?? 0)
+  const only = options.sceneIds?.length ? new Set(options.sceneIds) : null
+
   const chapterParas = chapters.map((ch) =>
     paragraphs(ch.text)
       .filter((p) => p && !HEADING.test(p))
@@ -106,17 +118,18 @@ export function attachPassages(
   /** 整本书的段落流：每段记住自己来自第几章。 */
   const flat: { text: string; chapter: number }[] = []
   chapterParas.forEach((paras, idx) => {
-    for (const text of paras) flat.push({ text, chapter: idx })
+    for (const text of paras) flat.push({ text, chapter: idx + offset })
   })
 
   /** 场景按书里的先后排序：优先 sourceRef.chapter，缺了就按比例估算。 */
-  const total = Math.max(1, chapters.length)
-  const order = blueprint.scenes.map((sc, i) => {
+  const total = Math.max(1, offset + chapters.length)
+  const pool = only ? blueprint.scenes.filter((sc) => only.has(sc.id)) : blueprint.scenes
+  const order = pool.map((sc, i) => {
     const hinted = sc.sourceRef?.chapter
     const chapter =
-      typeof hinted === 'number' && hinted >= 1 && hinted <= chapters.length
+      typeof hinted === 'number' && hinted >= 1 && hinted <= total
         ? hinted
-        : Math.min(total, Math.floor((i * total) / Math.max(1, blueprint.scenes.length)) + 1)
+        : Math.min(total, Math.floor((i * total) / Math.max(1, pool.length)) + 1)
     return { scene: sc, chapter, i }
   })
   order.sort((a, b) => a.chapter - b.chapter || a.i - b.i)
@@ -147,14 +160,14 @@ export function attachPassages(
       scene.sourceRef = {
         chapter: from,
         ...(to > from ? { chapterTo: to } : {}),
-        title: chapters[first.chapter]?.title ?? '',
+        title: chapters[first.chapter - offset]?.title ?? '',
         excerpt: truncate(paras[0]!, 200),
       }
     }
   })
 
   return {
-    scenes: blueprint.scenes.length,
+    scenes: order.length,
     paragraphs: paragraphCount,
     lines: lineCount,
     emptyScenes,

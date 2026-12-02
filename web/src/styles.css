@@ -1595,3 +1595,119 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
 :root[data-theme='light'] .theme-switch button.on { box-shadow: 0 1px 2px rgba(58, 44, 26, 0.16); }
 :root[data-theme='light'] .seal { box-shadow: 0 6px 18px -8px rgba(166, 58, 34, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.4); }
 }
+
+/* 先编多少章 */
+.slice-card {
+  margin-top: 22px;
+  padding: 26px 28px;
+  max-width: 780px;
+}
+
+.slice-card h2 {
+  font-family: var(--serif);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: .03em;
+  margin: 8px 0 10px;
+}
+
+.slice-card > p {
+  font-size: 13px;
+  line-height: 1.85;
+  margin: 0 0 20px;
+}
+
+.slice-card > p b {
+  color: var(--gold);
+  font-weight: 500;
+}
+
+.slice-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.slice-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color .16s, background .16s, transform .16s;
+}
+
+.slice-preset b {
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.slice-preset span {
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+.slice-preset:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+}
+
+.slice-preset.on {
+  border-color: rgba(211, 168, 106, .7);
+  background: rgba(211, 168, 106, .12);
+}
+
+.slice-preset.on b {
+  color: var(--gold);
+}
+
+.slice-custom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 12px 0 18px;
+  border-top: 1px solid var(--line);
+}
+
+.slice-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+/* 编译完成面板 */
+.done-panel {
+  margin-top: 18px;
+  padding: 20px;
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.done-line {
+  font-family: var(--serif);
+  font-size: 20px;
+  margin: 6px 0 4px;
+}
+
+.extend-note {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(211, 168, 106, .06);
+}
+
+@media (max-width: 860px) {
+  .slice-presets { grid-template-columns: repeat(2, 1fr); }
+  .slice-custom { flex-wrap: wrap; }
+}

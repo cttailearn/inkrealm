@@ -9,6 +9,7 @@ import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
 import { attachPassages } from '../src/pipeline/passage.ts'
 import { applyEdits, coerceEdits } from '../src/pipeline/adapt.ts'
 import { playTurn, PlayError } from '../src/game/play.ts'
+import { chainCanon } from '../src/pipeline/compile.ts'
 import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
 
 /* ───────────── JSON 修复 ───────────── */
@@ -428,4 +429,93 @@ test('applyEdits：只在原文里做逐字替换，没被提到的段落一个�
   assert.doesNotMatch(blueprint.scenes[0]!.passage[1]!, /徐婆婆/)
   /* 第二个场景完全没被提到：逐字不变 */
   assert.deepEqual(blueprint.scenes[1]!.passage, ['船已经离岸。缆绳还在水里晃，晃出一个很轻的圈。'])
+})
+
+/* ───────────── 先编一段、以后再续编 ───────────── */
+
+test('chainCanon：第 i 场一定有一条 canon 指向第 i+1 场，跨幕也接得上', () => {
+  const { blueprint } = tinyWorld()
+  /* 原蓝图的 s2 只有一条指回 s1 的 canon，这本书就没有下一场可读了 */
+  blueprint.scenes[1]!.branches = [{ id: 'br_x', text: '往回走', intent: '折返', kind: 'canon' as const, to: 's1', covers: [] }]
+  blueprint.scenes.push({
+    ...blueprint.scenes[1]!,
+    id: 's3',
+    title: '龙眠窟',
+    passage: ['窟里没有风。'],
+    lines: [],
+    branches: [],
+    sourceRef: { chapter: 3, title: '第三章', excerpt: '' },
+  } as never)
+  blueprint.acts.push({ id: 'act_2', title: '幕二', summary: '', sceneIds: ['s3'], chapterRange: [3, 3] })
+
+  const res = chainCanon(blueprint as never)
+  /* s1 本来就有一条指向 s2 的 canon，只需把 s2 那条指回 s1 的改成指向 s3 */
+  assert.equal(res.rewired, 1, JSON.stringify(res))
+  const canonOf = (id: string) => blueprint.scenes.find((s) => s.id === id)!.branches.find((b) => b.kind === 'canon')!
+  assert.equal(canonOf('s1').to, 's2')
+  assert.equal(canonOf('s2').to, 's3')
+  /* 最后一场没有分支：补一条「停一会儿」自指兜底，不能让玩家卡在空场景里 */
+  assert.equal(canonOf('s3').to, 's3')
+})
+
+test('chainCanon：续编只串接缝，老场景已有的分支一个字都不改', () => {
+  const { blueprint } = tinyWorld()
+  const s1 = blueprint.scenes[0]!
+  const before = s1.branches.map((b) => ({ ...b }))
+  blueprint.scenes.push({
+    ...blueprint.scenes[1]!,
+    id: 's3',
+    title: '龙眠窟',
+    branches: [],
+    sourceRef: { chapter: 3, title: '第三章', excerpt: '' },
+  } as never)
+  /* fromIndex 指向「接缝前一场」：只有 s2 需要改，s1 不许动 */
+  chainCanon(blueprint as never, 1)
+  assert.deepEqual(s1.branches, before)
+})
+
+test('attachPassages：续编只给新场景装原文，章号仍按全书算', () => {
+  const { bible, blueprint } = tinyWorld()
+  const before = blueprint.scenes[0]!.passage.slice()
+  blueprint.scenes.push({
+    ...blueprint.scenes[1]!,
+    id: 's3',
+    title: '龙眠窟',
+    passage: [],
+    lines: [],
+    sourceRef: { chapter: 3, title: '', excerpt: '' },
+    branches: [],
+  } as never)
+
+  const chapters = [
+    { index: 1, title: '第三章 骨上字', text: '骨头上刻着一个字。\n\n风从窟口漏进来，吹得那点火抖了一下。' },
+    { index: 2, title: '第四章 龙眠窟', text: '窟里没有风。' },
+  ]
+  const stats = attachPassages(blueprint as never, chapters as never, bible.characters as never, {
+    sceneIds: ['s3'],
+    chapterOffset: 2,
+  })
+
+  assert.equal(stats.scenes, 1, '只处理这一场')
+  assert.deepEqual(stats.emptyScenes, [])
+  assert.ok(blueprint.scenes[2]!.passage.length > 0)
+  /* 老场景原封不动 */
+  assert.deepEqual(blueprint.scenes[0]!.passage, before)
+  /* sourceRef 用的是全书绝对章号 */
+  assert.equal(blueprint.scenes[2]!.sourceRef!.chapter, 3)
+})
+
+test('checkEnding：半本书走到最后一场只「暂停」，不判通关', () => {
+  const { bible, blueprint } = tinyWorld()
+  blueprint.scenes[1]!.branches = [{ id: 'br_end', text: '走到头了', intent: '结束', kind: 'canon' as const, to: 's2', covers: [] }]
+  /* 只编了 2 章，全书 5 章 */
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 2, total: 5 }
+  const state = initState(bible as never, blueprint as never)
+  state.sceneId = 's2'
+  state.turn = 10
+  assert.equal(checkEnding(blueprint as never, state), null, '还有 3 章没编，不该收尾')
+
+  /* 全书都编完了：同样位置就该给结局 */
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
+  assert.notEqual(checkEnding(blueprint as never, state), null)
 })

@@ -1,11 +1,12 @@
 /**
  * 编译流水线：小说 → 世界圣经 + 可玩蓝图
  *
- * 八个阶段，前六个各由一个专职智能体负责，倒数第二个是交叉校验，
- * 最后一步是纯代码装订。每步都会推 CompileEvent，前端据此渲染实时进度。
+ * 十二步：前六步产出世界与地图，第七步把原文段落装进场景，第八步按需改编，
+ * 第九步拆分镜，第十步交叉校验，最后一步纯代码装订。
  *
- * 所有智能体共用同一套「用户消息 = JSON 任务包」的约定：本地引擎直接读这份 JSON，
- * 真实模型读系统提示词里的契约。因此换 provider 不影响管线。
+ * 长篇可以只先编一段：`CompileOptions.chapters` 给出本次编到第几章，
+ * 剩下的以后用 `extendCompile` 接着编——续编只追加新的场景与原文，
+ * 已经读过的正文一个字都不会动。
  */
 
 import type {
@@ -13,18 +14,15 @@ import type {
   Blueprint,
   Character,
   CompileEvent,
-  CompileLogEntry,
-  CompileState,
-  CompileStep,
   GameLocation,
   ProjectMeta,
   Settings,
   WorldBible,
   WorldCore,
+  ChapterCoverage,
 } from '../../../shared/types.ts'
-import { AGENT_NAMES, STEP_LABELS } from '../../../shared/types.ts'
-import { makeBackend } from '../llm/backend.ts'
 import type { Backend } from '../llm/backend.ts'
+import { makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson, pMap } from '../agents/role.ts'
 import { roleSystem } from '../agents/prompts.ts'
@@ -32,6 +30,7 @@ import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
 import { adaptPassages } from './adapt.ts'
 import { addOmissions, attachScripts } from './beats.ts'
+import { makeRunner, type Runner, type StepDef } from './runner.ts'
 import {
   coerceCast,
   coerceIssues,
@@ -43,10 +42,18 @@ import {
   type MetaOut,
   type WorldOut,
 } from './coerce.ts'
-import { readMeta, writeBlueprint, writeBible, writeMeta, writeNovel } from '../store/projects.ts'
+import {
+  readBible,
+  readBlueprint,
+  readMeta,
+  writeBlueprint,
+  writeBible,
+  writeMeta,
+  writeNovel,
+} from '../store/projects.ts'
 import { nowIso, paragraphs, truncate } from '../util/misc.ts'
 
-const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
+export const STEPS: StepDef[] = [
   { id: 'ingest', agent: 'splitter', desc: '读入原文，统计规模' },
   { id: 'chapters', agent: 'splitter', desc: '按章节/篇幅切分' },
   { id: 'tone', agent: 'compiler', desc: '判定类型、基调与主题' },
@@ -59,6 +66,17 @@ const STEPS: { id: string; agent: AgentKey; desc: string }[] = [
   { id: 'script', agent: 'scriptor', desc: '把原文拆成旁白与台词' },
   { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
+]
+
+/** 续编步骤：只跑「新章节 → 新场景 → 新原文 → 分镜 → 校验 → 装订」。 */
+export const EXTEND_STEPS: StepDef[] = [
+  { id: 'chapters', agent: 'splitter', desc: '切开新的章节' },
+  { id: 'level', agent: 'levelwright', desc: '给新章节写场景与选项' },
+  { id: 'passage', agent: 'levelwright', desc: '把新章节的原文装进新场景' },
+  { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
+  { id: 'script', agent: 'scriptor', desc: '把新原文拆成旁白与台词' },
+  { id: 'validate', agent: 'arbiter', desc: '检查新旧接缝' },
+  { id: 'assemble', agent: 'compiler', desc: '接上前文并落盘' },
 ]
 
 type LevelOut = NonNullable<ReturnType<typeof coerceLevel>>
@@ -101,10 +119,37 @@ function mergeBatches(parts: LevelOut[]): LevelOut {
     act.chapterRange = [list[0]?.sourceRef?.chapter ?? 1, list[list.length - 1]?.sourceRef?.chapter ?? 1]
   }
 
-  /* 原典链路：i → i+1，跨卷也要接上；最后一场留在终章，由结局判定收尾 */
-  for (let i = 0; i < readingOrder.length - 1; i++) {
-    const cur = readingOrder[i]!
-    const next = readingOrder[i + 1]!
+  const first = parts[0]!
+  return {
+    acts,
+    scenes,
+    endings: endings.slice(0, 6),
+    systems: first.systems,
+    opening: first.opening,
+    victory: parts.map((p) => p.victory).find((v) => v && v.length > 4) ?? '走到终章并作出选择。',
+    defeat: parts.map((p) => p.defeat).find((v) => v && v.length > 4) ?? '元气耗尽，或危机累积到极限。',
+  }
+}
+
+/**
+ * 串起「原典」这条路：第 i 场必须有一条 canon 指向第 i+1 场。
+ *
+ * 首次编译时把整本蓝图都串一遍；续编时只需要把新场景、以及新旧接缝串好，
+ * 绝不能碰老场景已有的分支——那可能已经被编辑器改过、被玩家读到过。
+ */
+export function chainCanon(blueprint: Blueprint, fromIndex = 0): { rewired: number; linked: number } {
+  const order = blueprint.acts.flatMap((act) => {
+    const list = blueprint.scenes.filter((s) => s.actId === act.id)
+    list.sort((a, b) => (a.sourceRef?.chapter ?? 0) - (b.sourceRef?.chapter ?? 0))
+    return list
+  })
+  const scenes = order.length ? order : blueprint.scenes
+  let rewired = 0
+  let linked = 0
+
+  for (let i = Math.max(0, fromIndex); i < scenes.length - 1; i++) {
+    const cur = scenes[i]!
+    const next = scenes[i + 1]!
     const canon = cur.branches.find((b) => b.kind === 'canon')
     if (canon && canon.to === next.id) continue
     const label = next.title ? `继续读下去：${next.title}` : '继续读下去'
@@ -112,6 +157,7 @@ function mergeBatches(parts: LevelOut[]): LevelOut {
       canon.to = next.id
       canon.text = label
       canon.covers = []
+      rewired += 1
     } else {
       cur.branches.unshift({
         id: `br_${cur.id}_canon`,
@@ -121,8 +167,10 @@ function mergeBatches(parts: LevelOut[]): LevelOut {
         to: next.id,
         covers: [],
       })
+      linked += 1
     }
   }
+
   for (const scene of scenes) {
     scene.branches = scene.branches.filter((b) => b.to !== scene.id || b.kind !== 'canon')
     if (!scene.branches.length) {
@@ -136,27 +184,7 @@ function mergeBatches(parts: LevelOut[]): LevelOut {
       })
     }
   }
-
-  const first = parts[0]!
-  return {
-    acts,
-    scenes,
-    endings: endings.slice(0, 6),
-    systems: first.systems,
-    opening: first.opening,
-    victory: parts.map((p) => p.victory).find((v) => v && v.length > 4) ?? '走到终章并作出选择。',
-    defeat: parts.map((p) => p.defeat).find((v) => v && v.length > 4) ?? '元气耗尽，或危机累积到极限。',
-  }
-}
-
-export interface CompileOptions {
-  meta: ProjectMeta
-  text: string
-  settings: Settings
-  emit: (event: CompileEvent) => void
-  signal?: AbortSignal
-  /** 演示模式：跳过真实网络调用的等待动画（本地引擎本来就是即时的） */
-  onProgress?: (progress: number, label: string) => void
+  return { rewired, linked }
 }
 
 /* ────────────────────── 分镜师的增量修补（可选的第二次过场） ────────────────────── */
@@ -167,112 +195,12 @@ interface ScriptAddition {
   why: string
 }
 
-interface ScriptEnrich {
-  added: number
-  omissions: number
+interface ScriptPatch {
+  additions: ScriptAddition[]
+  omissions: { from: string; reason: string }[]
 }
 
-/**
- * 让分镜师看一遍已经拆好的分镜，补几句过渡、并提出想删的地方。
- *
- * 硬约束（校验在本地做，不靠提示词）：
- * - 补写只能插在已有旁白后面，必须写清理由，每场最多两句；
- * - 想删的必须逐字存在于这一场的原文里，而且只会进 omissions 列表等作者确认；
- * - 改不了原文——它拿到的只有旁白文字，返回的「原句」对不上就整条丢弃。
- */
-export async function enrichScripts(opts: {
-  blueprint: Blueprint
-  characters: Character[]
-  backend: Backend
-  /** 只过这几场（长书抽样，别把几百场全发给模型） */
-  sceneIds?: string[]
-  signal?: AbortSignal
-}): Promise<ScriptEnrich> {
-  let added = 0
-  let omissions = 0
-  const only = opts.sceneIds ? new Set(opts.sceneIds) : null
-  const scenes = only ? opts.blueprint.scenes.filter((s) => only.has(s.id)) : opts.blueprint.scenes
-  await pMap(scenes, 2, async (scene) => {
-    if (!scene.script.length) return
-    const payload = JSON.stringify({
-      task: 'scriptor',
-      title: scene.title,
-      scene: {
-        id: scene.id,
-        title: scene.title,
-        summary: scene.summary,
-        atmosphere: scene.atmosphere,
-        participants: scene.participants,
-        mustEvents: scene.mustEvents,
-        /* 只给旁白，不给原文全文：分镜师看到的越少，越不容易自己编 */
-        narration: scene.script
-          .filter((b) => b.source === 'origin' && (b.kind === 'view' || b.kind === 'action'))
-          .slice(0, 12)
-          .map((b) => b.text),
-      },
-      characters: opts.characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
-    })
-    let res: { additions: ScriptAddition[]; omissions: { from: string; reason: string }[] } | null = null
-    try {
-      const got = await askJson<{ additions: ScriptAddition[]; omissions: { from: string; reason: string }[] }>({
-        backend: opts.backend,
-        agent: 'scriptor',
-        system: roleSystem('scriptor'),
-        user: payload,
-        coerce: (raw) => {
-          const rec = raw as Record<string, unknown>
-          const list = (v: unknown) => (Array.isArray(v) ? v : [])
-          const additions = list(rec['additions'])
-            .map((a) => a as Record<string, unknown>)
-            .map((a) => ({
-              after: String(a['after'] ?? '').trim().slice(0, 120),
-              text: String(a['text'] ?? '').trim().slice(0, 200),
-              why: String(a['why'] ?? '').trim().slice(0, 120),
-            }))
-            .filter((a) => a.text.length >= 2 && a.why.length >= 2)
-            .slice(0, 2)
-          const om = list(rec['omissions'])
-            .map((a) => a as Record<string, unknown>)
-            .map((a) => ({ from: String(a['from'] ?? '').trim().slice(0, 200), reason: String(a['reason'] ?? '').trim().slice(0, 200) }))
-            .filter((a) => a.from.length >= 4)
-            .slice(0, 2)
-          return additions.length || om.length ? { additions, omissions: om } : null
-        },
-        retries: 1,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      })
-      res = got.value
-    } catch {
-      res = null
-    }
-    if (!res) return
-    for (const add of res.additions) {
-      const idx = scene.script.findIndex((b) => b.source === 'origin' && b.text.includes(add.after) && add.after.length >= 2)
-      if (idx < 0) continue
-      scene.script.splice(idx + 1, 0, {
-        id: `${scene.id}_add${added + 1}`,
-        kind: 'added',
-        text: add.text,
-        source: 'added',
-        why: add.why,
-      })
-      added += 1
-    }
-    omissions += addOmissions(opts.blueprint, scene.id, 'scriptor', res.omissions).length
-  })
-  return { added, omissions }
-}
-
-/** 编译产物预览：让作者一眼看出旁白与台词是怎么交错的。 */
-function scriptPreview(blueprint: Blueprint): string {
-  return blueprint.scenes
-    .slice(0, 3)
-    .map((s) => {
-      const head = s.script.slice(0, 4).map((b) => (b.kind === 'dialogue' ? `${b.who ?? '某人'}：「${b.text}」` : b.text))
-      return `【${s.title}】\n${head.join('\n')}`
-    })
-    .join('\n\n')
-}
+/* ─────────────────────────────── 共用的小工具 ─────────────────────────────── */
 
 /** 场景抽样：长书有上百场，分镜师只过其中若干场，控制成本。 */
 function sampleScenes(blueprint: Blueprint, n: number): string[] {
@@ -290,7 +218,6 @@ function sampleScenes(blueprint: Blueprint, n: number): string[] {
 
 /** 章节载荷：大书抽样，避免把整本书塞进上下文。 */
 function chapterPayload(chapters: Chapter[], perChapter = 900, maxChapters = 12) {
-
   const make = (list: Chapter[], flag: boolean) =>
     list.map((c) => ({ index: c.index, title: c.title, text: truncate(c.text, perChapter), ...(flag ? { sampled: true } : {}) }))
   if (chapters.length <= maxChapters) return make(chapters, false)
@@ -320,64 +247,152 @@ function compactAnalysis(a: Analysis) {
   }
 }
 
-export async function runCompile(options: CompileOptions): Promise<ProjectMeta> {
-  const { meta, emit, signal } = options
-  const t0 = Date.now()
-  const steps: CompileStep[] = STEPS.map((s) => ({
-    id: s.id,
-    label: STEP_LABELS[s.id] ?? s.id,
-    agent: s.agent,
-    desc: s.desc,
-    status: 'pending' as const,
-  }))
-  const state: CompileState = { steps, log: [], artifacts: [], progress: 0, startedAt: t0 }
+/** 把整本书切成「这一次要编的那几章」。 */
+function takeChapters(chapters: Chapter[], from: number, to: number): Chapter[] {
+  return chapters.slice(Math.max(0, from - 1), Math.min(chapters.length, to))
+}
 
-  const snapshot = (): CompileState => ({ ...state, steps: steps.map((s) => ({ ...s })), log: state.log.slice() })
-  const log = (agent: string, level: CompileLogEntry['level'], text: string) => {
-    const entry: CompileLogEntry = { t: Date.now(), agent, level, text }
-    state.log.push(entry)
-    if (state.log.length > 200) state.log.splice(0, state.log.length - 200)
-    emit({ type: 'log', entry })
-  }
-  const publish = () => emit({ type: 'state', state: snapshot() })
-  const stepRef = (id: string) => steps.find((s) => s.id === id)!
-  const rnd = () => Math.floor(Math.random() * 360)
-  let spentTokens = 0
-  const spend = (trace: { tokens?: number }) => {
-    spentTokens += trace.tokens ?? 0
-  }
+/**
+ * 关卡规划：一次问 6 章，失败就劈半重来。
+ *
+ * 抽出来是因为首次编译与续编都要用，只是章节切片不同、id 前缀不同。
+ */
+async function planLevel(options: {
+  chapters: Chapter[]
+  chapterOffset: number
+  totalChapters: number
+  idBase: string
+  batchCount: number
+  batchIndex: number
+  title: string
+  author: string
+  backend: Backend
+  analysis: Analysis
+  genre: string[]
+  tone: string
+  world: WorldCore
+  characters: Character[]
+  locations: GameLocation[]
+  runner: Runner
+  signal?: AbortSignal
+  spend: (trace: { tokens?: number }) => void
+}): Promise<LevelOut> {
+  const {
+    chapters,
+    chapterOffset,
+    idBase,
+    batchCount,
+    batchIndex,
+    backend,
+    analysis,
+    genre,
+    tone,
+    world,
+    characters,
+    locations,
+    runner,
+    signal,
+    spend,
+  } = options
 
-  async function step<T>(id: string, agent: AgentKey, fn: () => Promise<T>): Promise<T> {
-    const ref = stepRef(id)
-    ref.status = 'running'
-    ref.startedAt = Date.now()
-    emit({ type: 'step', step: { ...ref } })
-    options.onProgress?.(state.progress, ref.label)
-    log(agent, 'info', `${AGENT_NAMES[agent] ?? agent} 开始：${ref.desc}`)
+  const planSlice = async (from: number, to: number, depth: number): Promise<LevelOut> => {
+    const slice = chapters.slice(from, to)
+    const sceneHint = Math.max(2, Math.min(6, slice.length))
+    const absoluteFrom = chapterOffset + from + 1
+    const absoluteTo = chapterOffset + to
+    const tag = `第 ${absoluteFrom}–${absoluteTo} 章`
     try {
-      const out = await fn()
-      ref.status = 'done'
-      ref.endedAt = Date.now()
-      ref.note = `${((ref.endedAt - (ref.startedAt ?? ref.endedAt)) / 1000).toFixed(1)}s`
-      const done = steps.filter((s) => s.status === 'done').length
-      state.progress = Math.round((done / steps.length) * 100)
-      emit({ type: 'step', step: { ...ref } })
-      publish()
-      return out
+      const res = (await askJson({
+        backend,
+        agent: 'levelwright',
+        system: roleSystem('levelwright'),
+        user: JSON.stringify({
+          task: 'level',
+          title: options.title,
+          author: options.author,
+          batch: {
+            index: batchIndex,
+            count: batchCount,
+            chapterFrom: absoluteFrom,
+            chapterTo: absoluteTo,
+            sceneCount: sceneHint,
+            note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
+          },
+          chapters: chapterPayload(slice, 1500, Math.min(6, slice.length)),
+          analysis: compactAnalysis(analysis),
+          genre,
+          tone,
+          world: { name: world.name, rules: world.rules, conflicts: world.conflicts },
+          characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role, motivation: c.motivation })),
+          locations: locations.map((l) => ({ id: l.id, name: l.name, danger: l.danger })),
+        }),
+        coerce: (v) =>
+          coerceLevel(v, {
+            idPrefix: `${idBase}c${absoluteFrom}_`,
+            actId: `${idBase}act_${absoluteFrom}`,
+            actTitle: `第 ${absoluteFrom}–${absoluteTo} 章`,
+            maxScenes: sceneHint + 3,
+          }) as LevelOut | null,
+        ...(signal ? { signal } : {}),
+      })) as unknown as { value: LevelOut; attempts: number; trace: { tokens?: number } }
+      spend(res.trace)
+      const v = res.value
+      runner.log(
+        'levelwright',
+        'info',
+        `${tag}：${v.scenes.length} 场 / ${v.scenes.reduce((n, s) => n + s.branches.length, 0)} 条选项 · ${(res.trace.tokens ?? 0).toLocaleString()} tokens${res.attempts > 1 ? ` · 修复 ${res.attempts - 1} 次` : ''}`,
+      )
+      return v
     } catch (err) {
-      ref.status = 'error'
-      ref.endedAt = Date.now()
-      ref.note = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160)
-      emit({ type: 'step', step: { ...ref } })
-      publish()
+      const msg = err instanceof Error ? err.message.slice(0, 90) : '未知错误'
+      if (to - from > 2 && depth < 4) {
+        const mid = Math.floor((from + to) / 2)
+        runner.log('levelwright', 'warn', `${tag} 失败（${msg}），劈成两半重来`)
+        const left = await planSlice(from, mid, depth + 1)
+        const right = await planSlice(mid, to, depth + 1)
+        return { ...mergeBatches([left, right]), acts: [...left.acts, ...right.acts] }
+      }
       throw err
     }
   }
 
-  const artifact = (name: string, preview: string) => {
-    state.artifacts.push(name)
-    emit({ type: 'artifact', name, preview: truncate(preview, 400) })
+  const total = chapters.length
+  const size = Math.max(1, Math.ceil(total / Math.max(1, batchCount)))
+  const spans: Array<[number, number]> = []
+  for (let from = 0; from < total; from += size) spans.push([from, Math.min(total, from + size)])
+
+  const parts = await pMap(spans, spans.length > 1 ? 2 : 1, ([from, to], i) => {
+    if (spans.length > 1) {
+      runner.log('levelwright', 'info', `第 ${i + 1}/${spans.length} 卷：第 ${chapterOffset + from + 1}–${chapterOffset + to} 章`)
+    }
+    return planSlice(from, to, 0)
+  })
+  return mergeBatches(parts)
+}
+
+/* ─────────────────────────────── 首次编译 ─────────────────────────────── */
+
+export interface CompileOptions {
+  meta: ProjectMeta
+  text: string
+  settings: Settings
+  emit: (event: CompileEvent) => void
+  signal?: AbortSignal
+  /** 演示模式：跳过真实网络调用的等待动画（本地引擎本来就是即时的） */
+  onProgress?: (progress: number, label: string) => void
+  /** 本次只编到第几章（含）。不填就编全书。 */
+  chapters?: number
+}
+
+export async function runCompile(options: CompileOptions): Promise<ProjectMeta> {
+  const { meta, emit, signal } = options
+  const runner = makeRunner(STEPS, emit, options.onProgress)
+  const { log, step, artifact } = runner
+  let spentTokens = 0
+  const spend = (trace: { tokens?: number }) => {
+    spentTokens += trace.tokens ?? 0
   }
+  const rnd = () => Math.floor(Math.random() * 360)
 
   /* ── 0. 摄入 ── */
   const raw = options.text.trim()
@@ -388,14 +403,23 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   })
 
   /* ── 1. 章节 ── */
-  const chapters = await step('chapters', 'splitter', async () => {
+  const allChapters = await step('chapters', 'splitter', async () => {
     const out = splitNovel(raw)
     log('splitter', 'info', `切分为 ${out.length} 章：${out.map((c) => c.title).join(' / ')}`)
     return out
   })
+
+  const totalChapters = allChapters.length
+  const limit = typeof options.chapters === 'number' && options.chapters > 0 ? Math.min(totalChapters, Math.floor(options.chapters)) : totalChapters
+  const chapters = takeChapters(allChapters, 1, limit)
+  const coverage: ChapterCoverage = { from: 1, to: limit, total: totalChapters }
+  if (limit < totalChapters) {
+    log('splitter', 'info', `这次只编前 ${limit} 章（全书 ${totalChapters} 章）。剩下的以后可以「续编」接上，已经读过的正文不会被改动。`)
+  }
   artifact('chapter-plan', chapters.map((c) => `${c.index}. ${c.title}（${c.text.length} 字）`).join('\n'))
 
-  const analysis = analyzeNovel(raw)
+  const scopeText = chapters.map((c) => c.text).join('\n\n')
+  const analysis = analyzeNovel(scopeText)
   const opening = openingExcerpt(chapters, 900)
   const genres = analysis.genres.slice(0, 3)
 
@@ -502,83 +526,31 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return res.value
   })
 
-  /* ── 6. 关卡 ── */
-  // 一次让模型写 12 场，输出窗口会被思维链吃穿（实测 stop=length）。所以：
-  // 6 章一卷、最多 6 场；某一卷失败就把它对半劈开重来——长书宁可多问几次，也不要翻车。
-  const CHAPTERS_PER_CALL = 6
+  /* ── 6. 关卡 ──
+     一次让模型写 12 场，输出窗口会被思维链吃穿（实测 stop=length）。
+     所以 6 章一卷、最多 6 场；某一卷失败就把它对半劈开重来。 */
   const level = await step('level', 'levelwright', async () => {
-    const total = chapters.length
-    const batchCount = Math.max(1, Math.ceil(total / CHAPTERS_PER_CALL))
-    const size = Math.max(1, Math.ceil(total / batchCount))
-    const spans: Array<[number, number]> = []
-    for (let from = 0; from < total; from += size) spans.push([from, Math.min(total, from + size)])
-
-    const planSlice = async (from: number, to: number, depth: number): Promise<LevelOut> => {
-      const slice = chapters.slice(from, to)
-      const sceneHint = Math.max(2, Math.min(6, slice.length))
-      const tag = `第 ${from + 1}–${to} 章`
-      try {
-        const res = (await askJson({
-          backend,
-          agent: 'levelwright',
-          system: roleSystem('levelwright'),
-          user: JSON.stringify({
-            task: 'level',
-            title: meta.title,
-            author: meta.author,
-            batch: {
-              index: depth + 1,
-              count: batchCount,
-              chapterFrom: from + 1,
-              chapterTo: to,
-              sceneCount: sceneHint,
-              note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
-            },
-            chapters: chapterPayload(slice, 1500, Math.min(CHAPTERS_PER_CALL, slice.length)),
-            analysis: compactAnalysis(analysis),
-            genre: metaOut.genre,
-            tone: metaOut.tone,
-            world: { name: worldOut.world.name, rules: worldOut.world.rules, conflicts: worldOut.world.conflicts },
-            characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role, motivation: c.motivation })),
-            locations: locations.map((l) => ({ id: l.id, name: l.name, danger: l.danger })),
-          }),
-          coerce: (v) =>
-            coerceLevel(v, {
-              idPrefix: `c${from + 1}_`,
-              actId: `act_${from + 1}`,
-              actTitle: `第 ${from + 1}–${to} 章`,
-              maxScenes: sceneHint + 3,
-            }) as LevelOut | null,
-          ...(signal ? { signal } : {}),
-        })) as unknown as { value: LevelOut; attempts: number; trace: { tokens?: number } }
-        spend(res.trace)
-        const v = res.value
-        log(
-          'levelwright',
-          'info',
-          `${tag}：${v.scenes.length} 场 / ${v.scenes.reduce((n, s) => n + s.branches.length, 0)} 条选项 · ${(res.trace.tokens ?? 0).toLocaleString()} tokens${res.attempts > 1 ? ` · 修复 ${res.attempts - 1} 次` : ''}`,
-        )
-        return v
-      } catch (err) {
-        const msg = err instanceof Error ? err.message.slice(0, 90) : '未知错误'
-        if (to - from > 2 && depth < 4) {
-          const mid = Math.floor((from + to) / 2)
-          log('levelwright', 'warn', `${tag} 失败（${msg}），劈成两半重来`)
-          const left = await planSlice(from, mid, depth + 1)
-          const right = await planSlice(mid, to, depth + 1)
-          return { ...mergeBatches([left, right]), acts: [...left.acts, ...right.acts] }
-        }
-        throw err
-      }
-    }
-
-    // 长书分批；两卷并发，否则一百章要等到天荒地老
-    const parts = await pMap(spans, spans.length > 1 ? 2 : 1, ([from, to], i) => {
-      if (spans.length > 1) log('levelwright', 'info', `第 ${i + 1}/${spans.length} 卷：第 ${from + 1}–${to} 章`)
-      return planSlice(from, to, 0)
+    const merged = await planLevel({
+      chapters,
+      chapterOffset: 0,
+      totalChapters: limit,
+      idBase: '',
+      batchCount: Math.max(1, Math.ceil(chapters.length / 6)),
+      batchIndex: 1,
+      title: meta.title,
+      author: meta.author,
+      backend,
+      analysis,
+      genre: metaOut.genre,
+      tone: metaOut.tone,
+      world: worldOut.world,
+      characters,
+      locations,
+      runner,
+      ...(signal ? { signal } : {}),
+      spend,
     })
-
-    const merged = mergeBatches(parts)
+    chainCanon(merged)
     log('levelwright', 'info', `${merged.acts.length} 幕 / ${merged.scenes.length} 场 / ${merged.endings.length} 个结局`)
     artifact('level', merged.scenes.map((s) => `[${s.actId}] ${s.title} — ${s.objective}`).join('\n'))
     return merged
@@ -596,11 +568,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   }
   await step('passage', 'levelwright', async () => {
     const stats = attachPassages(blueprint, chapters, characters)
-    log(
-      'levelwright',
-      'info',
-      `把 ${stats.paragraphs} 段原文装进 ${stats.scenes} 场，抽出 ${stats.lines} 句原文对白`,
-    )
+    log('levelwright', 'info', `把 ${stats.paragraphs} 段原文装进 ${stats.scenes} 场，抽出 ${stats.lines} 句原文对白`)
     if (stats.emptyScenes.length) log('levelwright', 'warn', `这些场次没有分到原文：${stats.emptyScenes.join('、')}`)
     artifact('passage', blueprint.scenes.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
     return stats
@@ -631,52 +599,15 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
   await step('script', 'scriptor', async () => {
     const stats = attachScripts(blueprint, characters)
     log('scriptor', 'info', `把 ${stats.beats} 句原文拆成旁白与台词：台词 ${stats.dialogue} 句，补写 ${stats.added} 句`)
-    /* 有真模型时，让分镜师再过一遍：它只能补过渡句（标注 added），不能改原文；
-       想删的内容一律进 omissions，等作者确认。长书只抽样若干场，控制成本。 */
-    if (!backend.local && blueprint.scenes.length) {
-      const sample = sampleScenes(blueprint, 12)
-      const made = await enrichScripts({ blueprint, characters, backend, sceneIds: sample, ...(signal ? { signal } : {}) })
-      if (made.added || made.omissions) {
-        log(
-          'scriptor',
-          'info',
-          `分镜师看过 ${sample.length} 场，补了 ${made.added} 句过渡${made.omissions ? `，另外提了 ${made.omissions} 处想删的地方——等你在编辑器里确认，不会自动删` : ''}`,
-        )
-      } else {
-        log('scriptor', 'info', `分镜师看过 ${sample.length} 场，觉得不需要补写，也没提删除`)
-      }
-    }
+    await enrichWithScriptor({ blueprint, characters, backend, runner, signal })
     artifact('script', scriptPreview(blueprint))
     return stats
   })
 
   /* ── 8. 校验 ── */
-  let issues: Issue[] = []
   await step('validate', 'arbiter', async () => {
-    const res = await askJson<Issue[]>({
-      backend,
-      agent: 'arbiter',
-      system: roleSystem('arbiter'),
-      user: JSON.stringify({
-        task: 'validate',
-        title: meta.title,
-        world: worldOut.world,
-        characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
-        locations,
-        scenes: level.scenes.map((s) => ({ id: s.id, actId: s.actId, title: s.title, participants: s.participants, exits: s.exits, check: s.check })),
-        endings: level.endings,
-      }),
-      coerce: (v) => coerceIssues(v),
-      retries: 1,
-      ...(signal ? { signal } : {}),
-    })
-    issues = res.value
-    spend(res.trace)
+    const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend })
     if (!issues.length) log('arbiter', 'info', '没有发现结构性问题')
-    for (const issue of issues.slice(0, 6)) {
-      log('arbiter', issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warn' : 'info', `[${issue.target}] ${issue.message} → ${issue.fix}`)
-    }
-    return issues
   })
 
   /* ── 9. 装订 ── */
@@ -689,7 +620,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       themes: metaOut.themes,
       source: {
         chars: raw.replace(/\s+/g, '').length,
-        chapters: chapters.length,
+        chapters: totalChapters,
         excerpt: raw.replace(/\s+/g, ' ').trim().slice(0, 200),
       },
       world: worldOut.world as WorldCore,
@@ -701,6 +632,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
     writeNovel(meta.id, raw)
     writeBible(meta.id, bible)
+    blueprint.coverage = coverage
     writeBlueprint(meta.id, blueprint)
 
     const done: ProjectMeta = {
@@ -715,23 +647,352 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       logline: bible.logline,
       stats: {
         sourceChars: raw.replace(/\s+/g, '').length,
-        chapters: chapters.length,
+        chapters: totalChapters,
         scenes: blueprint.scenes.length,
         characters: characters.length,
         turns: 0,
       },
       hasSave: false,
+      coverage,
       ...(adaptation ? { adaptation, adaptationApplied: adaptRes.applied } : {}),
     }
     writeMeta(done)
     log('compiler', 'artifact', `蓝图已落盘：${blueprint.scenes.length} 场，${blueprint.endings.length} 结局`)
+    if (limit < totalChapters) {
+      log(
+        'compiler',
+        'info',
+        `这次编到第 ${limit} 章。想继续往下读，点「续编后续章节」——只追加新的场景，前 ${limit} 章一个字都不会改。`,
+      )
+    }
     if (spentTokens) log('compiler', 'info', `本次编译一共用了 ${spentTokens.toLocaleString()} tokens（游玩期不会再有任何模型调用）`)
     return done
   })
 
-  state.endedAt = Date.now()
-  state.progress = 100
-  publish()
+  runner.finish()
   emit({ type: 'done', meta: finalMeta })
   return finalMeta
 }
+
+/* ─────────────────────────────── 续编 ─────────────────────────────── */
+
+export interface ExtendOptions {
+  meta: ProjectMeta
+  text: string
+  settings: Settings
+  emit: (event: CompileEvent) => void
+  signal?: AbortSignal
+  /** 续编到第几章（含）。不填就编到全书末尾。 */
+  chapters?: number
+  onProgress?: (progress: number, label: string) => void
+}
+
+/**
+ * 续编：把后面的章节接到已有蓝图末尾。
+ *
+ * 三条硬规则：
+ * 1. 老场景的 passage / branches / script 一个字节都不重写——可能已经被编辑器改过、被玩家读过。
+ * 2. 章节切分与首次编译完全一致（同一个 splitNovel），否则章号会对不上。
+ * 3. 只在末尾追加新幕，并把「上一卷最后一场」的 canon 接向新场景。
+ */
+export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta> {
+  const { meta, emit, signal } = options
+  const runner = makeRunner(EXTEND_STEPS, emit, options.onProgress)
+  const { log, step, artifact } = runner
+  let spentTokens = 0
+  const spend = (trace: { tokens?: number }) => {
+    spentTokens += trace.tokens ?? 0
+  }
+
+  const blueprint = readBlueprint(meta.id)
+  const bible = readBible(meta.id)
+  if (!blueprint || !bible) throw new Error('这本书还没有编译过，没法续编。')
+
+  const raw = options.text.trim()
+  const allChapters = await step('chapters', 'splitter', async () => {
+    const out = splitNovel(raw)
+    log('splitter', 'info', `全书 ${out.length} 章`)
+    return out
+  })
+
+  const totalChapters = allChapters.length
+  const already = meta.coverage?.to ?? Math.max(0, ...blueprint.scenes.map((s) => s.sourceRef?.chapterTo ?? s.sourceRef?.chapter ?? 0))
+  const limit =
+    typeof options.chapters === 'number' && options.chapters > 0 ? Math.min(totalChapters, Math.floor(options.chapters)) : totalChapters
+  if (limit <= already) {
+    throw new Error(`已经编到第 ${already} 章了，没有新的章节可以续编。`)
+  }
+  const chapters = takeChapters(allChapters, already + 1, limit)
+  const continuation: ChapterCoverage = { from: 1, to: limit, total: totalChapters }
+  log('splitter', 'info', `续编第 ${already + 1}–${limit} 章（${chapters.length} 章），前 ${already} 章的正文与选项保持原样`)
+
+  const scopeText = chapters.map((c) => c.text).join('\n\n')
+  const analysis = analyzeNovel(scopeText)
+  const backend = await makeBackend(options.settings)
+  log('compiler', 'info', `接入模型：${backend.label}`)
+
+  const idBase = `x${already + 1}_`
+  const level = await step('level', 'levelwright', async () => {
+    const merged = await planLevel({
+      chapters,
+      chapterOffset: already,
+      totalChapters,
+      idBase,
+      batchCount: Math.max(1, Math.ceil(chapters.length / 6)),
+      batchIndex: 1,
+      title: meta.title,
+      author: meta.author,
+      backend,
+      analysis,
+      genre: bible.genre,
+      tone: bible.tone,
+      world: bible.world,
+      characters: bible.characters,
+      locations: bible.locations,
+      runner,
+      ...(signal ? { signal } : {}),
+      spend,
+    })
+    log('levelwright', 'info', `新增 ${merged.acts.length} 幕 / ${merged.scenes.length} 场`)
+    artifact('level', merged.scenes.map((s) => `[${s.actId}] ${s.title} — ${s.objective}`).join('\n'))
+    return merged
+  })
+
+  /* 追加：老场景原封不动，新场景接在后面 */
+  const added = level.scenes
+  const before = blueprint.scenes.length
+  blueprint.scenes.push(...added)
+  for (const act of level.acts) {
+    if (!blueprint.acts.some((a) => a.id === act.id)) blueprint.acts.push(act)
+  }
+  const seenEnding = new Set(blueprint.endings.map((e) => e.title))
+  for (const e of level.endings) {
+    if (blueprint.endings.length >= 8) break
+    if (seenEnding.has(e.title)) continue
+    blueprint.endings.push({ ...e, id: blueprint.endings.some((x) => x.id === e.id) ? `${e.id}_x${blueprint.endings.length}` : e.id })
+    seenEnding.add(e.title)
+  }
+
+  const addedIds = added.map((s) => s.id)
+  await step('passage', 'levelwright', async () => {
+    const stats = attachPassages(blueprint, chapters, bible.characters, {
+      sceneIds: addedIds,
+      chapterOffset: already,
+    })
+    log('levelwright', 'info', `把新 ${stats.paragraphs} 段原文装进 ${stats.scenes} 场，抽出 ${stats.lines} 句对白`)
+    if (stats.emptyScenes.length) log('levelwright', 'warn', `这些新场次没有分到原文：${stats.emptyScenes.join('、')}`)
+    artifact('passage', added.map((s) => `【${s.title}】${s.passage[0] ?? ''}`).join('\n'))
+    return stats
+  })
+
+  /* 接缝：老卷末尾 → 新卷开头，以及新场景之间 */
+  const joined = chainCanon(blueprint, before - 1)
+  log('levelwright', 'info', `接上前文：改了 ${joined.rewired} 条老选项，新接 ${joined.linked} 条`)
+
+  const adaptation = (meta.adaptation ?? '').trim()
+  const adaptRes = await step('adapt', 'adapter', async () => {
+    if (!adaptation) {
+      log('adapter', 'info', '没有提出改编要求，新章节的正文也保持原文原样')
+      return { applied: 0, rejected: 0, scenes: 0, note: '未改编' }
+    }
+    const scoped: Blueprint = {
+      ...blueprint,
+      scenes: blueprint.scenes.filter((s) => addedIds.includes(s.id)),
+    }
+    const res = await adaptPassages({ blueprint: scoped, adaptation, backend, ...(signal ? { signal } : {}) })
+    if (res.applied) log('adapter', 'info', `按你的要求就地改了新章节里 ${res.applied} 处（涉及 ${res.scenes} 场）`)
+    else log('adapter', 'warn', `新章节没能落地改编要求：${res.note}`)
+    return res
+  })
+
+  await step('script', 'scriptor', async () => {
+    const stats = attachScripts(blueprint, bible.characters)
+    log('scriptor', 'info', `新场景拆出 ${stats.beats} 句：台词 ${stats.dialogue} 句，补写 ${stats.added} 句`)
+    await enrichWithScriptor({ blueprint, characters: bible.characters, backend, runner, signal, sceneIds: addedIds })
+    artifact('script', scriptPreview(blueprint))
+    return stats
+  })
+
+  await step('validate', 'arbiter', async () => {
+    const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend, only: addedIds })
+    if (!issues.length) log('arbiter', 'info', '新旧接缝没有发现结构性问题')
+  })
+
+  const finalMeta = await step('assemble', 'compiler', async () => {
+    blueprint.coverage = continuation
+    writeBlueprint(meta.id, blueprint)
+    const done: ProjectMeta = {
+      ...(readMeta(meta.id) ?? meta),
+      status: 'ready',
+      updatedAt: nowIso(),
+      stats: {
+        sourceChars: meta.stats.sourceChars,
+        chapters: totalChapters,
+        scenes: blueprint.scenes.length,
+        characters: bible.characters.length,
+        turns: meta.stats.turns ?? 0,
+      },
+      coverage: continuation,
+      ...(adaptation ? { adaptation, adaptationApplied: (meta.adaptationApplied ?? 0) + adaptRes.applied } : {}),
+    }
+    writeMeta(done)
+    log('compiler', 'artifact', `蓝图已更新：${blueprint.scenes.length} 场（新增 ${added.length} 场）`)
+    log('compiler', 'info', `现在可以读到第 ${limit} 章了${limit < totalChapters ? `；全书共 ${totalChapters} 章` : '，全书都在里面了'}`)
+    if (spentTokens) log('compiler', 'info', `本次续编用了 ${spentTokens.toLocaleString()} tokens（游玩期依旧不调用任何模型）`)
+    return done
+  })
+
+  runner.finish()
+  emit({ type: 'done', meta: finalMeta })
+  return finalMeta
+}
+
+/* ─────────────────────────── 编译期的小工序 ─────────────────────────── */
+
+async function enrichWithScriptor(options: {
+  blueprint: Blueprint
+  characters: Character[]
+  backend: Backend
+  runner: Runner
+  signal?: AbortSignal
+  sceneIds?: string[]
+}): Promise<void> {
+  const { blueprint, characters, backend, runner, signal } = options
+  if (backend.local || !blueprint.scenes.length) return
+  const sample = options.sceneIds?.length ? options.sceneIds.slice(0, 12) : sampleScenes(blueprint, 12)
+  const made = await enrichScripts({ blueprint, characters, backend, sceneIds: sample, ...(signal ? { signal } : {}) })
+  if (made.added || made.omissions) {
+    runner.log(
+      'scriptor',
+      'info',
+      `分镜师看过 ${sample.length} 场，补了 ${made.added} 句过渡${made.omissions ? `，另外提了 ${made.omissions} 处想删的地方——等你在编辑器里确认，不会自动删` : ''}`,
+    )
+  } else {
+    runner.log('scriptor', 'info', `分镜师看过 ${sample.length} 场，觉得不需要补写，也没提删除`)
+  }
+}
+
+async function validateBlueprint(options: {
+  blueprint: Blueprint
+  backend: Backend
+  runner: Runner
+  signal?: AbortSignal
+  spend: (trace: { tokens?: number }) => void
+  only?: string[]
+}): Promise<Issue[]> {
+  const { blueprint, backend, runner, signal } = options
+  const only = options.only?.length ? new Set(options.only) : null
+  const scenes = only ? blueprint.scenes.filter((s) => only.has(s.id)) : blueprint.scenes
+  const res = await askJson<Issue[]>({
+    backend,
+    agent: 'arbiter',
+    system: roleSystem('arbiter'),
+    user: JSON.stringify({
+      task: 'validate',
+      scenes: scenes.map((s) => ({ id: s.id, actId: s.actId, title: s.title, participants: s.participants, exits: s.exits, check: s.check })),
+      endings: blueprint.endings,
+    }),
+    coerce: (v) => coerceIssues(v),
+    retries: 1,
+    ...(signal ? { signal } : {}),
+  })
+  options.spend(res.trace)
+  for (const issue of res.value.slice(0, 6)) {
+    runner.log(
+      'arbiter',
+      issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warn' : 'info',
+      `[${issue.target}] ${issue.message} → ${issue.fix}`,
+    )
+  }
+  return res.value
+}
+
+function scriptPreview(blueprint: Blueprint): string {
+  return blueprint.scenes
+    .slice(0, 3)
+    .map((s) => s.script.slice(0, 4).map((b) => (b.kind === 'dialogue' ? `${b.who ?? '某人'}：${b.text}` : b.text)).join('\n'))
+    .join('\n\n')
+}
+
+async function enrichScripts(options: {
+  blueprint: Blueprint
+  characters: Character[]
+  backend: Backend
+  signal?: AbortSignal
+  sceneIds?: string[]
+}): Promise<{ added: number; omissions: number }> {
+  const { blueprint, characters, backend, signal } = options
+  const only = options.sceneIds?.length ? new Set(options.sceneIds) : null
+  const targets = blueprint.scenes.filter((s) => (only ? only.has(s.id) : true)).slice(0, 12)
+  let added = 0
+  let omissions = 0
+
+  await pMap(
+    targets,
+    2,
+    async (scene) => {
+      const narration = scene.script.filter((b) => b.kind === 'view').slice(0, 12).map((b) => b.text)
+      if (narration.length < 2) return
+      try {
+        const res = await askJson<ScriptPatch>({
+          backend,
+          agent: 'scriptor',
+          system: roleSystem('scriptor'),
+          user: JSON.stringify({
+            task: 'scriptor',
+            scene: { id: scene.id, title: scene.title, summary: scene.summary },
+            narration,
+            characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+          }),
+          coerce: (v) => {
+            const addRaw = Array.isArray(v['additions']) ? (v['additions'] as unknown[]) : []
+            const omRaw = Array.isArray(v['omissions']) ? (v['omissions'] as unknown[]) : []
+            const additions: ScriptAddition[] = []
+            for (const item of addRaw.slice(0, 2)) {
+              if (!item || typeof item !== 'object') continue
+              const rec = item as Record<string, unknown>
+              const after = String(rec['after'] ?? '').trim()
+              const text = String(rec['text'] ?? '').trim()
+              if (after.length < 6 || text.length < 2) continue
+              if (!narration.some((n) => n.includes(after))) continue
+              additions.push({ after, text: text.slice(0, 120), why: String(rec['why'] ?? '').slice(0, 80) })
+            }
+            const omissions = omRaw
+              .slice(0, 2)
+              .map((item) => {
+                const rec = (item ?? {}) as Record<string, unknown>
+                return { from: String(rec['from'] ?? '').trim(), reason: String(rec['reason'] ?? '').slice(0, 120) }
+              })
+              .filter((x) => x.from.length >= 4)
+            return { additions, omissions }
+          },
+          retries: 0,
+          ...(signal ? { signal } : {}),
+        })
+        for (const add of res.value.additions) {
+          const idx = scene.script.findIndex((b) => b.kind === 'view' && b.text.includes(add.after))
+          if (idx < 0) continue
+          const id = `${scene.id}_add${scene.script.length}`
+          scene.script.splice(idx + 1, 0, {
+            id,
+            kind: 'added',
+            text: add.text,
+            source: 'added',
+            why: add.why,
+          })
+          added += 1
+        }
+        if (res.value.omissions.length) {
+          const before = blueprint.omissions?.length ?? 0
+          addOmissions(blueprint, scene.id, 'scriptor', res.value.omissions)
+          omissions += (blueprint.omissions?.length ?? 0) - before
+        }
+      } catch {
+        /* 分镜师是可选的：失败就当它没说过 */
+      }
+    },
+  )
+  return { added, omissions }
+}
+
+export { mergeBatches, sampleScenes, chapterPayload, compactAnalysis, takeChapters, planLevel }

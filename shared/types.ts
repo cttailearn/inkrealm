@@ -17,6 +17,21 @@ export interface ProjectStats {
   turns: number
 }
 
+/**
+ * 已编译的章节范围。
+ *
+ * 长篇可以只先编一段（`to` < `total`），剩下的以后接着编；
+ * 续编时只在末尾追加新场景，已经读过的正文一个字都不动。
+ */
+export interface ChapterCoverage {
+  /** 从第几章开始（目前总是 1） */
+  from: number
+  /** 编到第几章（含） */
+  to: number
+  /** 全书一共多少章 */
+  total: number
+}
+
 export interface ProjectMeta {
   id: string
   title: string
@@ -34,6 +49,11 @@ export interface ProjectMeta {
   adaptation?: string
   /** 实际在原文里改动了几处（0 表示提了要求但没能落地） */
   adaptationApplied?: number
+  /**
+   * 已经编进游戏里的章节范围。
+   * 长篇可以先编前 N 章，之后再「续编」把后面的章节接上去。
+   */
+  coverage?: ChapterCoverage
   error?: string
 }
 
@@ -309,6 +329,11 @@ export interface Blueprint {
   defeat: string
   /** 编译期提出、还没被作者确认的删除项 */
   omissions?: Omission[]
+  /**
+   * 已编到第几章。`to < total` 表示这是连载中的半本书：
+   * 走到最后一场只会「暂停」，不会判定通关，等续编之后再往下读。
+   */
+  coverage?: ChapterCoverage
 }
 
 /* ─────────────────────────── 编译流程 ─────────────────────────── */

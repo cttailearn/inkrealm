@@ -8,6 +8,7 @@ interface Props {
   projects: ProjectMeta[]
   onOpen: (project: ProjectMeta) => void
   onEdit: (project: ProjectMeta) => void
+  onExtend: (project: ProjectMeta) => void
   onRestart: (project: ProjectMeta) => void
   onDelete: (project: ProjectMeta) => void
   onRefresh: () => void
@@ -16,8 +17,18 @@ interface Props {
 const COMPILE_CHAIN = ['章节切分', '世界构架', '人物铸形', '情节测绘', '关卡设计', '原文装订', '因果校验']
 const PLAY_CHAIN = ['翻页读原文', '掷骰结算', '选项分支', '达成结局']
 
+/** 这本书还有没有没编的章节。 */
+function restChapters(p: ProjectMeta): number {
+  if (!p.coverage) return 0
+  return Math.max(0, p.coverage.total - p.coverage.to)
+}
+
 function statusText(p: ProjectMeta): string {
-  if (p.status === 'ready') return p.stats.turns > 0 ? `已游玩 ${p.stats.turns} 回合` : '蓝图就绪'
+  if (p.status === 'ready') {
+    const rest = restChapters(p)
+    const base = p.stats.turns > 0 ? `已游玩 ${p.stats.turns} 回合` : '蓝图就绪'
+    return rest ? `${base} · 还有 ${rest} 章未编` : base
+  }
   if (p.status === 'compiling') return '正在编译…'
   if (p.status === 'error') return '编译中断'
   return '尚未编译'
@@ -47,7 +58,7 @@ function useCharCount(text: string): number {
   return chars
 }
 
-export default function Library({ projects, onOpen, onEdit, onRestart, onDelete, onRefresh }: Props) {
+export default function Library({ projects, onOpen, onEdit, onExtend, onRestart, onDelete, onRefresh }: Props) {
   const [showNew, setShowNew] = useState(false)
   const [title, setTitle] = useState('')
   const [author, setAuthor] = useState('')
@@ -225,7 +236,7 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
                 {p.status === 'ready' ? (
                   <>
                     <span>
-                      <b>{p.stats.chapters || '—'}</b> 章
+                      <b>{p.coverage ? `${p.coverage.to}/${p.coverage.total}` : p.stats.chapters || '—'}</b> 章
                     </span>
                     <span>
                       <b>{p.stats.scenes || '—'}</b> 幕
@@ -275,6 +286,18 @@ export default function Library({ projects, onOpen, onEdit, onRestart, onDelete,
                     title="改选项、补分支、让 AI 补几条路"
                   >
                     编辑
+                  </button>
+                ) : null}
+                {p.status === 'ready' && restChapters(p) > 0 ? (
+                  <button
+                    className="btn small"
+                    title="把还没编的章节接到这本书后面，已读过的正文不会变"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onExtend(p)
+                    }}
+                  >
+                    续编
                   </button>
                 ) : null}
                 {p.status === 'ready' && p.hasSave ? (
