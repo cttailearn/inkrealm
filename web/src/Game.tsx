@@ -658,6 +658,9 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   const choices = ending ? [] : latest?.choices ?? opening?.choices ?? []
   const sceneId = session?.state.sceneId ?? opening?.sceneId ?? ''
   const scene = blueprint?.scenes.find((s) => s.id === sceneId) ?? null
+  /* 这一页相对原文改了什么。没有变体命中时永远是空数组——
+     空数组的意思是：屏幕上每一个字都是原文，一个字都没动过。 */
+  const shownVariants = latest?.variantEdits ?? []
   const act = blueprint?.acts.find((a) => a.id === (session?.state.actId ?? opening?.actId))
   const state: GameState | null = session?.state ?? null
   /* 「我是谁」以存档为准：主角铸形给的人优先，老存档退回人物表里标了 player 的那个。
@@ -697,7 +700,6 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     () => latest?.passage ?? opening?.passage ?? [],
     [latest, opening],
   )
-
   /* 分栏翻页：整场正文放进一个 CSS 多栏容器，栏宽正好等于阅读区宽度、栏高等于一屏高度，
      浏览器自己把文字排进去，一栏就是一屏。这样不靠字数和行高估算，
      短句、长台词、空白都会自动填满，不会出现「一屏只飘着半截」的事。 */
@@ -1333,6 +1335,21 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
               ) : (
                 <p className="muted small">这一场没有标注原文出处。</p>
               )}
+              {/* 你这一版与原文的差别，逐条摊开：改了哪几句、为什么改、什么时候才看得到 */}
+              {shownVariants.length ? (
+                <div className="variant-note">
+                  <div className="variant-head">
+                    这一页你读到的是另一个版本
+                    <span className="muted small">共 {shownVariants.length} 处，逐条与原文对得上</span>
+                  </div>
+                  {shownVariants.map((v, i) => (
+                    <div className="variant-row" key={`${v.from}-${i}`}>
+                      <div className="variant-from">{v.from}</div>
+                      <div className="variant-to">{v.to}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </section>
 
             {bible ? (

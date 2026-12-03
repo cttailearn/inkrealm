@@ -1,0 +1,50 @@
+原文变体：同一页，换个身份读出另一版
+
+小说不只是被切成关卡——它会因为「你是谁」而略有不同。这一步只在编译期做一次，
+游玩时仍然零模型调用、零智能体。
+
+做了什么
+
+- Scene.variants：{ when: { avatar?, talent?, branch?, flags? }, edits: [{from,to}], why? }
+  同一变体里多个条件是「且」；空条件不算命中。
+- server/src/pipeline/variants.ts（读取层，纯计算）：conditionOk / applyVariant /
+  viewScene。变体不写回 passage，只在读这一页时叠加，所以原文永远可查。
+- server/src/pipeline/variant-design.ts（编排层）：coerceVariants 逐条核对 from 是否
+  在原始原文里逐字存在（4-60 字）、同条件同 from 只改一次、paras 越界整条驳回。
+- 新增第 16 步「原文变体师」（agent variantor），放在 threads 之后——变体条件要引用
+  真实存在的 avatar/talent/branch id，这个清单到支线织完才定型。
+- 游玩期：TurnRecord.variantIds/variantEdits；右栏「原文出处」下多一块
+  「这一页你读到的是另一个版本」，逐条列出被替换的原文与替换后的文字。
+  这一块不出现，就代表屏幕上每个字都是原文。
+
+三条不能破的规矩
+
+- from 必须在原文里逐字存在，替换不到就驳回；一条 from 只替换第一次。
+- 空条件不算数：没有 when 的变体会把整场换掉，比不改更糟，校验阶段直接挡住。
+- 三种条件语义不同：avatar = 换成这个人才读得到；talent = 带着这项能力才读得到；
+  branch = 从这个选项走过来才读得到。
+
+顺带修掉的真实缺陷
+
+- 变体整步失败会把整本书带走（真实模型跑 demo 时在 variantor 崩了，blueprint 变成
+  null）：改为整步自己吞掉错误，最坏结果只是「这一版正文与原文逐字相同」。
+- 一次把 24 场的整段原文塞进一个请求，是这个流程里最容易崩的地方：改为每 3 场一批，
+  一批没问出来只损失那三场。
+- coerceVariants 在 paras 全部越界时静默放宽成「全场可改」——模型说的是「只改第 10
+  段」，放宽等于替它下了一个它没做的决定；改为整条驳回。
+- 一条建议被扣两次分（整条建不起来时先记一次，里面每处失败又各记一次）：
+  改为一条建议只扣一次。
+- 客户端断开（关标签页、网络抖动、读超时）会让 meta 被写成 status='error'：
+  改为退回 'draft'，用户可以原样再点一次，而不是看到一条编译失败。
+- 编译一步要跑几分钟，SSE 期间不发字节，会被浏览器/代理当死连接掐掉：
+  新增每 15 秒一个注释行保活。
+
+验证
+
+- 单测 63/63（新增 13 项：无变体逐字相同、命中只改那几处、反向替换还原原文、
+  同一条 from 只替换一次、空条件/越权 id/对不上原文全部驳回、playTurn 带
+  variantIds 且 narration === passage.join）。
+- pnpm check:variant 离线自检全绿。
+- 真实模型实测（deepseek-v4.1-flash-1017，demo 书）：5 场 · 14 条变体 · 16 处替换 ·
+  悬空条件 0 · 对不上原文 0；两个身份读到不同的页，每处都能反向还原成原文。
+- pnpm test / pnpm typecheck / pnpm build / pnpm e2e 全绿。

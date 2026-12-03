@@ -15,6 +15,8 @@ import { resolveProfile, saveProfile, deleteProfile } from '../src/llm/profiles.
 import { classifyFailure } from '../src/pipeline/failure.ts'
 import { checkpointSteps, fingerprintOf, newCheckpoint } from '../src/pipeline/checkpoint.ts'
 import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
+import { viewScene, applyVariant, conditionOk, conditionLabel } from '../src/pipeline/variants.ts'
+import { coerceVariants, conditionKnown } from '../src/pipeline/variant-design.ts'
 
 /* ───────────── JSON 修复 ───────────── */
 
@@ -914,4 +916,236 @@ test('fillThreads：被模型漏掉的主角也能拿到专属支线，每项能
   /* 再补一次不该再长东西 */
   const again = fillThreads(w.blueprint as never, w.blueprint.avatars as never)
   assert.equal(again, 0, '补齐应当是幂等的')
+})
+
+/* ───────────── 原文变体：谁在走，决定读到哪一版 ───────────── */
+
+test('viewScene：没有变体命中时，读到的就是原文，一个标点都不差', () => {
+  /* 这是整条变体机制的底线断言：变体是叠加上去的，不是替换掉的。
+     只要这条不成立，「忠于原文」就成了一句空话。 */
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  s1.variants = [
+    {
+      id: 'v_only_for_other',
+      when: { avatar: 'av_2' },
+      edits: [{ from: '钟响了十七下', to: '钟响了十八下' }],
+    },
+  ]
+  const state = initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const view = viewScene(s1 as never, state)
+  assert.deepEqual(view.passage, s1.passage, '没命中就不能改动正文')
+  assert.deepEqual(view.ids, [])
+  assert.deepEqual(view.edits, [])
+  assert.equal(view.note, '')
+})
+
+test('viewScene：命中某个身份时只改那几处，其余段落仍是原文', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  const original = s1.passage.slice()
+  s1.variants = [
+    {
+      id: 'v_oracle',
+      when: { avatar: 'av_1' },
+      paras: [1],
+      edits: [{ from: '把手往袖子里收了收', to: '把手往袖子里收了收，指节在抖' }],
+      why: '守门人看得出她在怕',
+    },
+  ]
+  const state = initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const view = viewScene(s1 as never, state)
+  assert.deepEqual(view.ids, ['v_oracle'])
+  assert.equal(view.edits.length, 1)
+  assert.equal(view.passage[0], original[0], '没被点名的段落必须逐字不变')
+  assert.equal(view.passage[1], '徐婆婆没有说话，只把手往袖子里收了收，指节在抖。')
+  assert.match(view.note, /改了 1 处/)
+})
+
+test('applyVariant：from 对不上原文就不改，绝不做模糊匹配', () => {
+  const passage = ['钟响了十七下。', '雾从台阶底下漫上来。']
+  const res = applyVariant(passage, {
+    id: 'v_1',
+    when: { avatar: 'av_1' },
+    edits: [
+      { from: '钟响了十八下', to: '钟响了十九下' }, // 原文是十七下，对不上
+      { from: '雾从台阶', to: '雾从石阶' }, // 这个能对上
+    ],
+  } as never)
+  assert.equal(res.edits.length, 1)
+  assert.equal(res.passage[0], '钟响了十七下。', '对不上的必须原封不动')
+  assert.equal(res.passage[1], '雾从石阶底下漫上来。')
+})
+
+test('applyVariant：同一条 from 只替换第一次，不会把整段都改掉', () => {
+  const res = applyVariant(['灯亮着。灯亮着。'], {
+    id: 'v_1',
+    when: { avatar: 'av_1' },
+    edits: [{ from: '灯亮着', to: '灯灭了' }],
+  } as never)
+  assert.equal(res.passage[0], '灯灭了。灯亮着。')
+})
+
+test('conditionOk：空条件不算命中，多个条件之间是「且」', () => {
+  const w = tinyWorld()
+  const state = initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  /* 空条件等于无条件：那种变体会把整场原文换掉，比不改更糟 */
+  assert.equal(conditionOk({}, state), false)
+  assert.equal(conditionOk(undefined, state), false)
+  assert.equal(conditionOk({ avatar: 'av_1' }, state), true)
+  assert.equal(conditionOk({ avatar: 'av_2' }, state), false)
+  assert.equal(conditionOk({ avatar: 'av_1', talent: 'tal_seen' }, state), true)
+  /* 身份对了但能力不对：整条不成立，不能只满足一半就套上去 */
+  assert.equal(conditionOk({ avatar: 'av_1', talent: 'tal_pull' }, state), false)
+  assert.equal(conditionOk({ flags: ['never_set'] }, state), false)
+})
+
+test('conditionOk：来路（branch）条件只在从那条路走过来时成立', () => {
+  const w = tinyWorld()
+  const state = initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1' })
+  assert.equal(conditionOk({ branch: 'br_2' }, state, 'br_2'), true)
+  assert.equal(conditionOk({ branch: 'br_2' }, state, 'br_1'), false)
+})
+
+test('conditionLabel：说明写成人话，不是 id', () => {
+  const label = conditionLabel(
+    { avatar: 'av_1', talent: 'tal_seen' },
+    { avatar: { av_1: '沈砚' }, talent: { tal_seen: '记门' } },
+  )
+  assert.match(label, /沈砚/)
+  assert.match(label, /记门/)
+  assert.doesNotMatch(label, /av_1|tal_seen/)
+})
+
+test('coerceVariants：引用了不存在的主角/能力，整条驳回', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  const ctx = {
+    avatarIds: new Set(['av_1']),
+    talentIds: new Set(['tal_seen']),
+    branchIds: new Set(['br_1']),
+  }
+  const res = coerceVariants(
+    [
+      { when: { avatar: 'av_1' }, edits: [{ from: '钟响了十七下', to: '钟响了十八下' }] },
+      { when: { avatar: 'av_ghost' }, edits: [{ from: '雾从台阶', to: '雾从石阶' }] },
+      { when: { talent: 'tal_ghost' }, edits: [{ from: '雾从台阶', to: '雾从石阶' }] },
+    ],
+    s1 as never,
+    ctx,
+  )
+  assert.equal(res.variants.length, 1, '只有引用了真实 id 的那条能留下')
+  assert.equal(res.rejected, 2)
+  assert.ok(conditionKnown({ avatar: 'av_1' }, ctx))
+  assert.ok(!conditionKnown({ avatar: 'av_ghost' }, ctx))
+})
+
+test('coerceVariants：from 不在原始原文里就驳回，且不做模糊匹配', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  const ctx = { avatarIds: new Set(['av_1']), talentIds: new Set([]), branchIds: new Set([]) }
+  const res = coerceVariants(
+    [
+      /* 差一个字：原文是「钟响了十七下」，这里多了个改过的尾字 */
+      { when: { avatar: 'av_1' }, edits: [{ from: '钟响了十八下', to: '钟响了十九下' }] },
+      /* 太短，不许 */
+      { when: { avatar: 'av_1' }, edits: [{ from: '钟', to: '鼓' }] },
+      /* 这一条是真的逐字存在 */
+      { when: { avatar: 'av_1' }, edits: [{ from: '雾从台阶底下漫上来', to: '雾从石阶底下漫上来' }] },
+    ],
+    s1 as never,
+    ctx,
+  )
+  assert.equal(res.variants.length, 1)
+  assert.equal(res.variants[0]!.edits[0]!.from, '雾从台阶底下漫上来')
+  assert.equal(res.rejected, 2)
+})
+
+test('coerceVariants：同一条件下同一条 from 只许改一次，避免两条变体互相覆盖', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  const ctx = { avatarIds: new Set(['av_1']), talentIds: new Set([]), branchIds: new Set([]) }
+  const res = coerceVariants(
+    [
+      { when: { avatar: 'av_1' }, edits: [{ from: '钟响了十七下', to: '钟响了十八下' }] },
+      { when: { avatar: 'av_1' }, edits: [{ from: '钟响了十七下', to: '钟响了十九下' }] },
+    ],
+    s1 as never,
+    ctx,
+  )
+  assert.equal(res.variants.length, 1, '第二条改的是同一处，必须驳回')
+  assert.equal(res.variants[0]!.edits[0]!.to, '钟响了十八下')
+})
+
+test('coerceVariants：paras 越界与空条件都被挡住', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  const ctx = { avatarIds: new Set(['av_1']), talentIds: new Set([]), branchIds: new Set([]) }
+  const res = coerceVariants(
+    [
+      /* 空条件：会把整场换掉，比不改更糟 */
+      { when: {}, edits: [{ from: '钟响了十七下', to: '钟响了十八下' }] },
+      /* paras 指向不存在的段落：限定范围后找不到 from，应当驳回 */
+      { when: { avatar: 'av_1' }, paras: [9], edits: [{ from: '钟响了十七下', to: '钟响了十八下' }] },
+      /* 正常一条 */
+      { when: { avatar: 'av_1' }, paras: [0], edits: [{ from: '钟响了十七下', to: '钟响了十八下' }] },
+    ],
+    s1 as never,
+    ctx,
+  )
+  assert.equal(res.variants.length, 1)
+  assert.deepEqual(res.variants[0]!.paras, [0])
+})
+
+test('playTurn：带变体的场景翻页后，记录的正是屏幕上那一版，且能核对改了哪几句', () => {
+  const w = tinyWorld()
+  const s2 = w.blueprint.scenes[1]!
+  s2.variants = [
+    {
+      id: 'v_careful',
+      when: { avatar: 'av_1' },
+      edits: [{ from: '晃出一个很轻的圈', to: '晃出一个很轻的圈，圈里有一点白' }],
+      why: '守门人先看见水里那点白',
+    },
+  ]
+  const session = {
+    id: 'sess_1',
+    projectId: 'p1',
+    state: initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' }),
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const res = playTurn({
+    session: session as never,
+    bible: w.bible as never,
+    blueprint: w.blueprint as never,
+    choiceId: 'br_1',
+  })
+  assert.deepEqual(res.record.variantIds, ['v_careful'])
+  assert.equal(res.record.variantEdits?.length, 1)
+  assert.match(res.record.passage[0]!, /圈里有一点白/)
+  /* narration 必须是 passage 拼出来的那一版，界面上不会两处不一致 */
+  assert.equal(res.record.narration, res.record.passage.join('\n\n'))
+})
+
+test('playTurn：没有变体命中就不写 variantIds——那意味着每个字都是原文', () => {
+  const w = tinyWorld()
+  const session = {
+    id: 'sess_2',
+    projectId: 'p1',
+    state: initState(w.bible as never, w.blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' }),
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const res = playTurn({
+    session: session as never,
+    bible: w.bible as never,
+    blueprint: w.blueprint as never,
+    choiceId: 'br_1',
+  })
+  assert.equal(res.record.variantIds, undefined)
+  assert.equal(res.record.variantEdits, undefined)
+  assert.deepEqual(res.record.passage, w.blueprint.scenes[1]!.passage)
 })

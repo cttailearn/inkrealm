@@ -35,6 +35,7 @@ import { agentSystem } from '../agents/prompts-store.ts'
 import { splitNovel, openingExcerpt, type Chapter } from './chapters.ts'
 import { attachPassages } from './passage.ts'
 import { adaptPassages } from './adapt.ts'
+import { designVariants } from './variant-design.ts'
 import { addOmissions, attachScripts } from './beats.ts'
 import { makeRunner, type Runner, type StepDef } from './runner.ts'
 import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
@@ -76,6 +77,7 @@ export const STEPS: StepDef[] = [
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把原文拆成旁白与台词' },
   { id: 'threads', agent: 'threadweaver', desc: '给每个主角织出专属的路' },
+  { id: 'variant', agent: 'variantor', desc: '换个身份走进去，这一页读出什么差别' },
   { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
@@ -88,6 +90,7 @@ export const EXTEND_STEPS: StepDef[] = [
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把新原文拆成旁白与台词' },
   { id: 'threads', agent: 'threadweaver', desc: '给新章节织专属支线' },
+  { id: 'variant', agent: 'variantor', desc: '给新场景编排原文变体' },
   { id: 'validate', agent: 'arbiter', desc: '检查新旧接缝' },
   { id: 'assemble', agent: 'compiler', desc: '接上前文并落盘' },
 ]
@@ -966,6 +969,62 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return { woven: count, scenes: woven.threads.length, note: woven.note }
   })
 
+  /* ── 7e. 原文变体：换个身份、换项能力、换条来路，同一页该读出什么差别 ──
+     必须放在 threads 之后：变体的条件要引用真实存在的 avatar / talent / branch id，
+     而这个清单要到支线织完才算定型。这一步只往 scenes[].variants 里写替换对，
+     不改 passage——所以没命中变体的玩家读到的仍是一个字没动的原文。 */
+  await step('variant', 'variantor', async () => {
+    if (!avatars.length) {
+      log('variantor', 'info', '这本书没有可选主角，原文只有一种读法')
+      return { variants: 0, edits: 0 }
+    }
+    /* 变体是加法：它失败不该把整本书带走。走到这一步时关卡、原文、分镜、支线都已经编好，
+       最坏的结果是「这一版的正文和原文逐字相同」——那仍然是一本可以玩完的书。
+       所以这一步自己吞掉错误，只在日志里说清楚为什么没有变体。 */
+    let res: Awaited<ReturnType<typeof designVariants>>
+    try {
+      res = await designVariants({
+        blueprint,
+        avatars,
+        backend,
+        ...(signal ? { signal } : {}),
+        limit: 24,
+      })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      const message = err instanceof Error ? err.message : String(err)
+      log('variantor', 'warn', `原文变体这一步没跑完（${message}），这一版正文与原文逐字相同`)
+      return { variants: 0, edits: 0 }
+    }
+    if (res.variants) {
+      log(
+        'variantor',
+        'info',
+        `同一页看出 ${res.variants} 种读法：${res.scenes} 场各多了一版，共 ${res.edits} 处替换`,
+      )
+      artifact(
+        'variant',
+        blueprint.scenes
+          .filter((s) => s.variants?.length)
+          .slice(0, 6)
+          .map((s) => {
+            const lines = (s.variants ?? []).map((v) => {
+              const who = v.when.avatar
+                ? characters.find((c) => (avatars.find((a) => a.id === v.when.avatar)?.characterId ?? '') === c.id)?.name ??
+                  v.when.avatar
+                : v.when.talent ?? v.when.branch ?? '有条件'
+              return `  · ${who}：${v.why ?? v.edits[0]?.to?.slice(0, 30) ?? ''}`
+            })
+            return `【${s.title}】\n${lines.join('\n')}`
+          })
+          .join('\n\n'),
+      )
+    } else {
+      log('variantor', 'info', res.note || '没有哪一页值得区分身份，正文保持原样')
+    }
+    return { variants: res.variants, edits: res.edits }
+  })
+
   /* ── 8. 校验 ── */
   await step('validate', 'arbiter', async () => {
     const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend })
@@ -1246,6 +1305,35 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
     if (count) log('threadweaver', 'info', `新章节里织出 ${count} 条专属支线`)
     else log('threadweaver', 'warn', woven.note || '新章节没有织出专属支线，其余部分不受影响')
     return { woven: count, scenes: woven.threads.length, note: woven.note }
+  })
+
+  /* 新场景也要编排变体：否则续编之后，读者换个人走进新章节，读到的还是同一版 */
+  await step('variant', 'variantor', async () => {
+    const avatars = blueprint.avatars ?? []
+    if (!avatars.length) {
+      log('variantor', 'info', '这本书没有可选主角，原文只有一种读法')
+      return { variants: 0, edits: 0 }
+    }
+    /* 与首次编译同一条纪律：续编是加法，变体失败不许把已经能玩的新章节判死。 */
+    let res: Awaited<ReturnType<typeof designVariants>>
+    try {
+      res = await designVariants({
+        blueprint,
+        avatars,
+        backend,
+        ...(signal ? { signal } : {}),
+        sceneIds: addedIds,
+        limit: 16,
+      })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      const message = err instanceof Error ? err.message : String(err)
+      log('variantor', 'warn', `新场景的原文变体没跑完（${message}），这些场次的正文与原文逐字相同`)
+      return { variants: 0, edits: 0 }
+    }
+    if (res.variants) log('variantor', 'info', `新场景多出 ${res.variants} 种读法，共 ${res.edits} 处替换`)
+    else log('variantor', 'info', res.note || '新场景没有需要区分身份的地方，正文保持原样')
+    return { variants: res.variants, edits: res.edits }
   })
 
   await step('validate', 'arbiter', async () => {

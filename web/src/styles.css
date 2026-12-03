@@ -2238,3 +2238,41 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   text-indent: 0;
   color: var(--ink);
 }
+
+/* ── 原文变体：这一版与原文差在哪 ── */
+.variant-note {
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+.variant-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--serif);
+  font-size: 13.4px;
+  color: var(--gold);
+  margin-bottom: 9px;
+}
+.variant-row {
+  margin-bottom: 8px;
+  padding-left: 9px;
+  border-left: 2px solid rgba(211, 168, 106, 0.32);
+}
+.variant-from {
+  font-family: var(--serif);
+  font-size: 12.6px;
+  line-height: 1.62;
+  color: var(--ink-dim);
+  text-decoration: line-through;
+  text-decoration-color: rgba(194, 73, 47, 0.5);
+  text-decoration-thickness: 1px;
+}
+.variant-to {
+  font-family: var(--serif);
+  font-size: 12.9px;
+  line-height: 1.64;
+  color: var(--ink);
+  margin-top: 2px;
+}

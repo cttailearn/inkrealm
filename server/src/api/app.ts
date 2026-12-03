@@ -26,6 +26,7 @@ import { classifyFailure } from '../pipeline/failure.ts'
 import { splitNovel } from '../pipeline/chapters.ts'
 import { PlayError, playTurn } from '../game/play.ts'
 import { avatarOptions, branchChoices, initState } from '../game/engine.ts'
+import { viewScene } from '../pipeline/variants.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { EditError, addBranch, patchScene, removeBranch, repairBranchIds, suggestBranches, updateBranch } from '../edit/ops.ts'
 import { resolveOmission, scriptOf } from '../pipeline/beats.ts'
@@ -325,6 +326,11 @@ api.get('/projects/:id/compile', async (c) => {
   activeCompiles.add(id)
 
   return streamSSE(c, async (stream) => {
+    /* 一步要跑好几分钟（真实模型写一整卷的场景），这期间 SSE 上一个字节都不发。
+       浏览器和中间代理都会把长时间静默的连接当死连接掐掉，所以固定发注释行保活。 */
+    const beat = setInterval(() => {
+      void stream.writeSSE({ data: ': keep' }).catch(() => {})
+    }, 15_000)
     const emit = (event: CompileEvent) => {
       void stream.writeSSE({ data: JSON.stringify(event) }).catch(() => {})
     }
@@ -340,9 +346,22 @@ api.get('/projects/:id/compile', async (c) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
-      writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
-      emit({ type: 'error', message, advice: classifyFailure(message, settings) })
+      /* 连接断了不等于这本书编译失败：用户关了标签页、手机切了网络、或者客户端读超时，
+         都会让 c.req.raw.signal 中止。这种情况把状态退回「还没编」，用户可以原样再点一次，
+         而不是看到一条「编译失败」的红字和一份被写坏的 meta。 */
+      if (c.req.raw.signal.aborted) {
+        writeMeta({
+          ...fresh,
+          status: 'draft',
+          error: undefined,
+          updatedAt: nowIso(),
+        })
+      } else {
+        writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
+        emit({ type: 'error', message, advice: classifyFailure(message, settings) })
+      }
     } finally {
+      clearInterval(beat)
       activeCompiles.delete(id)
     }
     await stream.writeSSE({ data: '[done]' }).catch(() => {})
@@ -376,6 +395,9 @@ api.get('/projects/:id/extend', async (c) => {
   activeCompiles.add(id)
 
   return streamSSE(c, async (stream) => {
+    const beat = setInterval(() => {
+      void stream.writeSSE({ data: ': keep' }).catch(() => {})
+    }, 15_000)
     const emit = (event: CompileEvent) => {
       void stream.writeSSE({ data: JSON.stringify(event) }).catch(() => {})
     }
@@ -391,9 +413,13 @@ api.get('/projects/:id/extend', async (c) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
+      /* 续编断了不能把整本书退回失败态：前半本还是能玩的。 */
       writeMeta({ ...fresh, status: 'ready', error: undefined, updatedAt: nowIso() })
-      emit({ type: 'error', message, advice: classifyFailure(message, settings) })
+      if (!c.req.raw.signal.aborted) {
+        emit({ type: 'error', message, advice: classifyFailure(message, settings) })
+      }
     } finally {
+      clearInterval(beat)
       activeCompiles.delete(id)
     }
     await stream.writeSSE({ data: '[done]' }).catch(() => {})
@@ -546,6 +572,8 @@ api.post('/projects/:id/sessions', async (c) => {
   const starters = branchChoices(blueprint, session.state)
   const person = avatar ? bible.characters.find((ch) => ch.id === avatar.characterId) : undefined
   const talent = avatar?.talents.find((t) => t.id === talentId)
+  /* 开场也可能有变体：用你选的身份走进第一页，读到的可能与原文不同 */
+  const openingView = opening ? viewScene(opening, session.state) : null
   return c.json({
     session,
     opening: {
@@ -555,7 +583,7 @@ api.post('/projects/:id/sessions', async (c) => {
       sceneId: session.state.sceneId,
       locationId: session.state.locationId,
       actId: session.state.actId,
-      passage: opening?.passage ?? [],
+      passage: openingView?.passage ?? [],
       lines: opening?.lines ?? [],
       script: opening ? scriptOf(blueprint, opening.id, bible.characters) : [],
       choices: starters,

@@ -308,6 +308,13 @@ export interface Scene {
   sourceRef?: SourceRef
   /** 这一场呈现的原文段落（逐段，未经模型改写） */
   passage: string[]
+  /**
+   * 原文的其它版本：换个人来走、带着另一项能力、从另一条路过来，读到的可能是另一版。
+   *
+   * 空数组（老工程）表示这一场只有一种读法。变体只在条件命中时叠加上去，
+   * 没命中的段落仍是 passage 里的原文，一个字都不差。
+   */
+  variants?: PassageVariant[]
   /** 从原文里抽出来的对白（说话人 + 原句） */
   lines: NpcLine[]
   /** 分镜脚本：旁白 / 台词 / 动作 / 补写，游玩时按这个顺序铺开 */
@@ -535,9 +542,55 @@ export type AgentKey =
   | 'levelwright'
   | 'scriptor'
   | 'adapter'
+  | 'variantor'
   | 'branchsmith'
   | 'threadweaver'
   | 'arbiter'
+
+/* ─────────────────────── 原文变体：谁在走，决定读到哪一版 ─────────────────────── */
+
+/**
+ * 一段原文在某个条件下的另一个版本。
+ *
+ * 只允许用 from→to 的就地替换来表达：`from` 必须是这一场原始正文里逐字存在的片段。
+ * 因此「没有条件命中时」，玩家读到的仍然是一个字都没变的原文——变体是叠加上去的，
+ * 不是替换掉的。
+ */
+export interface PassageVariant {
+  id: string
+  /** 什么时候用这一版（空 conditions 表示无条件，通常不会出现） */
+  when: VariantCondition
+  /** 只改这几段（下标，0 基）；空表示全场的段落都可以按 edits 改 */
+  paras?: number[]
+  /** 就地替换：每一条只命中一次 */
+  edits: EditPair[]
+  /** 为什么会有这一版，给编辑器和日志看 */
+  why?: string
+}
+
+/**
+ * 变体的触发条件。
+ *
+ * 三种条件刻意分开，因为它们在游玩时的语义不同：
+ * - avatar：换成这个人才看得到（别人根本不会读到这一版）
+ * - talent：带着这项能力才看得到
+ * - branch：从这个选项走过来才看得到（同一场，进来的路不同，读到的也不同）
+ */
+export interface VariantCondition {
+  avatar?: string
+  talent?: string
+  branch?: string
+  /** 需要置位的 flag（全部满足） */
+  flags?: string[]
+}
+
+/** 原文替换对：把 from 就地换成 to。 */
+export interface EditPair {
+  /** 哪一场（变体里省略，因为变体本身挂在场景上） */
+  sceneId?: string
+  from: string
+  to: string
+}
 
 export interface TurnRecord {
   id: string
@@ -558,6 +611,15 @@ export interface TurnRecord {
   choices: Choice[]
   sceneBefore: string
   sceneAfter: string
+  /**
+   * 这一幕用的是哪一版原文（变体 id）。
+   *
+   * 没有变体命中就不写这个字段——那就意味着屏幕上每一个字都是原始正文。
+   * 记下来是为了让人随时能回头核对「这一版到底改了哪几句」。
+   */
+  variantIds?: string[]
+  /** 这一版相对原始正文改了什么（逐条，便于界面标注与核对） */
+  variantEdits?: EditPair[]
 }
 
 export interface SessionData {
@@ -840,6 +902,7 @@ export const STEP_LABELS: Record<string, string> = {
   passage: '原文装订',
   script: '分镜拆解',
   adapt: '原文校订',
+  variant: '原文变体',
   threads: '人物支线',
   validate: '因果校验',
   assemble: '蓝图装订',
@@ -855,6 +918,7 @@ export const AGENT_NAMES: Record<string, string> = {
   levelwright: '关卡设计师',
   scriptor: '分镜师',
   adapter: '原文校订者',
+  variantor: '原文变体师',
   branchsmith: '分支设计师',
   threadweaver: '人物支线编织师',
   arbiter: '因果校验官',

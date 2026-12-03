@@ -30,6 +30,24 @@ import {
   scene as sceneOf,
   talentBonus,
 } from './engine.ts'
+import { viewScene, type VariantNames } from '../pipeline/variants.ts'
+
+/**
+ * 变体条件里存的是 id，界面上要的是名字。
+ *
+ * 只在这一处做换算，别处一律用 id —— 变体的判定必须只看 id，
+ * 否则改一个角色名就会让所有变体失效。
+ */
+function variantNames(blueprint: Blueprint, bible: WorldBible): VariantNames {
+  const avatar: Record<string, string> = {}
+  const talent: Record<string, string> = {}
+  for (const av of blueprint.avatars ?? []) {
+    const person = bible.characters.find((c) => c.id === av.characterId)
+    avatar[av.id] = person?.name ?? av.id
+    for (const t of av.talents) talent[t.id] = t.name
+  }
+  return { avatar, talent }
+}
 
 /** 玩家点了走不通的选项时抛出，API 层翻成 400。 */
 export class PlayError extends Error {}
@@ -88,6 +106,9 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   if (ending) state = { ...state, endingId: ending.id }
 
   const passage = target.passage ?? []
+  /* 同一场原文在不同身份/能力/来路下可能读到不同的版本。
+     没有变体命中时，这里返回的就是 passage 本身——原文一个字都没变。 */
+  const view = viewScene(target, state, branch.id, variantNames(blueprint, bible))
   const npcs: NpcLine[] = target.lines ?? []
   /* 分镜：老工程没有 script 时现拆一份，保证界面永远有旁白与台词可读 */
   const beats = scriptOf(blueprint, target.id, bible.characters)
@@ -98,15 +119,16 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
     at: nowIso(),
     choiceId: branch.id,
     choiceText: branch.text,
-    passage,
+    passage: view.passage,
     beats,
-    narration: passage.join('\n\n'),
+    narration: view.passage.join('\n\n'),
     npcs,
     ...(check ? { check } : {}),
     delta,
     choices,
     sceneBefore: before.id,
     sceneAfter: target.id,
+    ...(view.ids.length ? { variantIds: view.ids, variantEdits: view.edits } : {}),
   }
 
   session.turns.push(record)
