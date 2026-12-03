@@ -5,8 +5,10 @@
  * 然后把这一场的原文段落原样翻出来。所以每一屏正文都是小说里真实存在的句子。
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import type {
+  AvatarOption,
   Beat,
   Blueprint,
   CheckOutcome,
@@ -46,6 +48,22 @@ interface Opening {
   lines: NpcLine[]
   script?: Beat[]
   choices: Choice[]
+  /** 这一局你扮演谁：老工程没有这个字段 */
+  actor?: Actor
+}
+
+/** 这一局你扮演的那个人，与带上路的那项能力。 */
+interface Actor {
+  avatarId: string
+  characterId: string
+  name: string
+  hue: number
+  situation: string
+  drive: string
+  talentId: string
+  talentName: string
+  talentDesc: string
+  talentNote: string
 }
 
 const STAT_LABEL = Object.fromEntries(DEFAULT_STATS.map((s) => [s.key, s.label]))
@@ -111,32 +129,129 @@ function CheckBlock({ check }: { check: CheckOutcome }) {
  *
  * memo 很关键：翻页时 pageIdx 一变，Game 整个重渲染，但正文这一屏的 children
  * 一字节都没变。不 memo 的话每次翻页都要重建几百个 <p>，一帧就掉到 34ms。
+ *
+ * `you` 是这一局玩家扮演的人的角色 id：编译期分镜只写人名，因为同一本书
+ * 谁都能当主角；把「你」这个字放在渲染层换，才能让不同的人读同一份原文。
  */
-const Script = memo(function Script({ beats }: { beats: Beat[] }) {
-  if (!beats.length) return <p className="narration muted">（这一场没有分到原文）</p>
+/** 原文里的引号：中文小说用「“…”」，也有用「「…」」的。 */
+const QUOTE_RE = /[“「]([^”」]{1,400})[”」]/g
+
+/**
+ * 正文的渲染方式：**把原文段落原样打印出来**。
+ *
+ * 分镜（beats）只用来做两件事：把引号里的话标成对白、认出这句是谁说的。
+ * 打印时用的仍是 scene.passage 里的那串字符本身——不重排、不替换人名、不改标点。
+ * 之前按拍逐条渲染，会把作者的一整段切成好几段，还把弯引号换成了「」，
+ * 那就不是「正文即原文」了。
+ */
+const Script = memo(function Script({
+  beats,
+  passage,
+  you,
+}: {
+  beats: Beat[]
+  passage: string[]
+  you?: string | undefined
+}) {
+  const hasPara = beats.some((b) => typeof b.para === 'number')
+
+  /* 老存档没有 para：还是按拍显示，不然对不上段落 */
+  if (!hasPara) {
+    if (!beats.length) return <p className="narration muted">（这一场没有分到原文）</p>
+    return (
+      <div className="passage script">
+        {beats.map((b) => (
+          <BeatView key={b.id} beat={b} you={you} />
+        ))}
+      </div>
+    )
+  }
+
+  /* para → 这一段里的台词拍（按出现顺序），用来标注说话人与「你」 */
+  const byPara = new Map<number, Beat[]>()
+  /* 补写的句子没有对应段落：挂到它前面那一段的末尾，照样看得见，也标着「补写」 */
+  const addedByPara = new Map<number, Beat[]>()
+  let lastPara = -1
+  for (const b of beats) {
+    if (typeof b.para === 'number') lastPara = b.para
+    if (b.source === 'added') {
+      const key = typeof b.para === 'number' ? b.para : lastPara
+      const list = addedByPara.get(key) ?? []
+      list.push(b)
+      addedByPara.set(key, list)
+      continue
+    }
+    if (b.kind !== 'dialogue' || typeof b.para !== 'number') continue
+    const list = byPara.get(b.para) ?? []
+    list.push(b)
+    byPara.set(b.para, list)
+  }
+
+  if (!passage.length) return <p className="narration muted">（这一场没有分到原文）</p>
+
   return (
     <div className="passage script">
-      {beats.map((b) =>
-        b.kind === 'dialogue' ? (
-          <div className={`say-line kind-${b.source}`} key={b.id}>
-            {b.who ? <span className="say-name">{b.who}</span> : null}
-            <span>「{b.text}」</span>
-            {b.source === 'added' ? (
-              <span className="beat-tag" title={b.why ?? '这一句是补写的'}>
-                补写
-              </span>
-            ) : null}
-          </div>
-        ) : (
-          <p className={`narration beat-${b.kind}`} key={b.id} title={b.why ?? undefined}>
-            {b.source === 'added' ? <span className="beat-tag">补写</span> : null}
-            {b.text}
-          </p>
-        ),
-      )}
+      {passage.map((text, pi) => {
+        const lines = byPara.get(pi) ?? []
+        let q = 0
+        const parts: ReactNode[] = []
+        let cursor = 0
+        QUOTE_RE.lastIndex = 0
+        for (const m of text.matchAll(QUOTE_RE)) {
+          const at = m.index ?? 0
+          if (at > cursor) parts.push(text.slice(cursor, at))
+          const beat = lines[q]
+          q += 1
+          const mine = Boolean(you && beat?.characterId === you)
+          parts.push(
+            <span className={`said${mine ? ' mine' : ''}`} key={`${pi}_${at}`}>
+              {m[0]}
+              {mine ? <em className="said-you">你</em> : null}
+            </span>,
+          )
+          cursor = at + m[0].length
+        }
+        if (cursor < text.length) parts.push(text.slice(cursor))
+        const extra = addedByPara.get(pi) ?? []
+        return (
+          <Fragment key={`p${pi}`}>
+            <p className="narration para">{parts.length ? parts : text}</p>
+            {extra.map((b) => (
+              <p className="narration beat-added" key={b.id} title={b.why ?? undefined}>
+                <span className="beat-tag">补写</span>
+                {b.text}
+              </p>
+            ))}
+          </Fragment>
+        )
+      })}
     </div>
   )
 })
+
+/** 一拍怎么显示（只给没有段落信息的老存档用）。 */
+function BeatView({ beat: b, you }: { beat: Beat; you?: string | undefined }) {
+  const mine = Boolean(you && b.characterId === you)
+  if (b.kind === 'dialogue') {
+    return (
+      <div className={`say-line kind-${b.source}${mine ? ' mine' : ''}`}>
+        {b.who ? <span className="say-name">{b.who}</span> : null}
+        <span className="say-text">{b.text}</span>
+        {b.source === 'added' ? (
+          <span className="beat-tag" title={b.why ?? '这一句是补写的'}>
+            补写
+          </span>
+        ) : null}
+      </div>
+    )
+  }
+  return (
+    <p className={`narration beat-${b.kind}`} title={b.why ?? undefined}>
+      {b.source === 'added' ? <span className="beat-tag">补写</span> : null}
+      {b.text}
+    </p>
+  )
+}
 
 /** 老存档没有分镜：把段落当成旁白显示，照样能读。 */
 function beatsOf(rec: { beats?: Beat[]; passage: string[] }): Beat[] {
@@ -221,6 +336,106 @@ function EndingCard({ ending }: { ending: Ending }) {
   )
 }
 
+/**
+ * 选人页：开新档之前，先决定「你是谁、带上哪一手」。
+ *
+ * 为什么不是简单一个下拉框：这两个选择会真的改变这一局的读法——
+ * 不同的人看同一场戏，能走的路不一样；同一场戏里，「你」这个字落在谁的台词上也不一样。
+ * 所以这里把每个人「非要走不可」的那件事摊开给玩家看，让他按自己的性子挑。
+ */
+function AvatarPicker({
+  options,
+  avatarId,
+  talentId,
+  onAvatar,
+  onTalent,
+  onBegin,
+  onClose,
+  busy,
+}: {
+  options: AvatarOption[]
+  avatarId: string | null
+  talentId: string | null
+  onAvatar: (id: string) => void
+  onTalent: (id: string) => void
+  onBegin: () => void
+  onClose: () => void
+  busy: boolean
+}) {
+  const picked = options.find((o) => o.avatar.id === avatarId) ?? options[0]
+  return (
+    <Modal
+      title="这一次，你是谁"
+      hint="从书里的人里挑一个来当。同一本书，换个身份，看见的与走得到的都不一样。"
+      onClose={onClose}
+      size="wide"
+      footer={
+        <>
+          <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
+            先不玩
+          </button>
+          <button type="button" className="btn primary" onClick={onBegin} disabled={busy || !picked || !talentId}>
+            {busy ? '正在翻开…' : '就这么走进这本书'}
+          </button>
+        </>
+      }
+    >
+      <div className="picker">
+        <div className="picker-people">
+          {options.map((o) => (
+            <button
+              key={o.avatar.id}
+              type="button"
+              className={`person-row${o.avatar.id === picked?.avatar.id ? ' on' : ''}`}
+              onClick={() => onAvatar(o.avatar.id)}
+            >
+              <Avatar name={o.name} hue={o.hue} size={32} />
+              <span className="person-body">
+                <span className="person-name">
+                  {o.name}
+                  {o.title ? <em>{o.title}</em> : null}
+                </span>
+                <span className="person-drive">{o.avatar.drive}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+
+        {picked ? (
+          <div className="picker-detail">
+            <p className="picker-situation">{picked.avatar.situation}</p>
+            {/* 「处境」里常常已经把外貌写进去了（模型爱这么写），别再重复一遍 */}
+            {picked.appearance && !picked.avatar.situation.includes(picked.appearance) ? (
+              <p className="muted small">{picked.appearance}</p>
+            ) : null}
+            <div className="picker-label">
+              带上哪一手
+              <span className="muted small">只能带一样：能力决定你在这本书里最擅长解决哪类麻烦</span>
+            </div>
+            <div className="talent-list">
+              {picked.talents.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`talent-row${t.id === talentId ? ' on' : ''}`}
+                  onClick={() => onTalent(t.id)}
+                >
+                  <span className="talent-name">{t.name}</span>
+                  <span className="talent-blurb">{t.blurb}</span>
+                  <span className="talent-sum">{t.summary}</span>
+                </button>
+              ))}
+            </div>
+            {picked.avatar.focus?.length ? (
+              <p className="muted small">在意的东西：{picked.avatar.focus.join('、')}</p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  )
+}
+
 export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Props) {
   const [meta, setMeta] = useState<ProjectMeta | null>(null)
   const [bible, setBible] = useState<WorldBible | null>(null)
@@ -237,6 +452,11 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   /* 正在改名的存档 id 与输入框里的草稿 */
   const [renaming, setRenaming] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
+  /* 开新档前先选「当谁、带哪项能力」 */
+  const [avatars, setAvatars] = useState<AvatarOption[]>([])
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pendingAvatar, setPendingAvatar] = useState<string | null>(null)
+  const [pendingTalent, setPendingTalent] = useState<string | null>(null)
   /* 窄屏：左右栏收成抽屉，同一时刻只开一个 */
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null)
   /** 横向翻到第几屏（0 基）。最后一屏是「做决定」的那一屏。 */
@@ -340,7 +560,17 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
         const old = await getJson<{ session: SessionData }>(`/api/projects/${projectId}/sessions/${target}`)
         applySession(data.blueprint, old.session)
       } else {
-        await startNew()
+        /* 没有存档：先问「你要当谁」，而不是替玩家决定 */
+        const list = await getJson<{ avatars: AvatarOption[] }>(`/api/projects/${projectId}/avatars`).catch(() => ({ avatars: [] }))
+        setAvatars(list.avatars)
+        if (list.avatars.length) {
+          const first = list.avatars[0]
+          setPendingAvatar(first?.avatar.id ?? null)
+          setPendingTalent(first?.talents[0]?.id ?? null)
+          setPickerOpen(true)
+        } else {
+          await startNew()
+        }
       }
       await refreshSaves()
     } catch (err) {
@@ -351,26 +581,45 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, saveId])
 
-  const startNew = useCallback(async () => {
-    setError('')
-    setEnding(null)
-    try {
-      const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`, {})
-      setSession(res.session)
-      setOpening(res.opening)
-      setPageIdx(0)
-      await refreshSaves()
-      return res.session.id
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-      return null
-    }
-  }, [projectId, refreshSaves])
+  const startNew = useCallback(
+    async (pick?: { avatarId?: string; talentId?: string }) => {
+      setError('')
+      setEnding(null)
+      try {
+        const body = pick?.avatarId ? { avatarId: pick.avatarId, ...(pick.talentId ? { talentId: pick.talentId } : {}) } : {}
+        const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`, body)
+        setSession(res.session)
+        setOpening(res.opening)
+        setPageIdx(0)
+        await refreshSaves()
+        return res.session.id
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        return null
+      }
+    },
+    [projectId, refreshSaves],
+  )
 
   const restart = useCallback(async () => {
     setRestartOpen(false)
-    await startNew()
-  }, [startNew])
+    setSession(null)
+    setOpening(null)
+    setEnding(null)
+    if (avatars.length) {
+      setPendingTalent(null)
+      setPickerOpen(true)
+    } else {
+      await startNew()
+    }
+  }, [avatars.length, startNew])
+
+  /** 选人页点「就这么走进这本书」：带着主角与能力开一局。 */
+  const beginAs = useCallback(async () => {
+    if (!pendingAvatar || !pendingTalent) return
+    setPickerOpen(false)
+    await startNew({ avatarId: pendingAvatar, talentId: pendingTalent })
+  }, [pendingAvatar, pendingTalent, startNew])
 
   useEffect(() => {
     void load()
@@ -410,8 +659,18 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   const sceneId = session?.state.sceneId ?? opening?.sceneId ?? ''
   const scene = blueprint?.scenes.find((s) => s.id === sceneId) ?? null
   const act = blueprint?.acts.find((a) => a.id === (session?.state.actId ?? opening?.actId))
-  const player = bible?.characters.find((c) => c.role === 'player') ?? bible?.characters[0] ?? null
   const state: GameState | null = session?.state ?? null
+  /* 「我是谁」以存档为准：主角铸形给的人优先，老存档退回人物表里标了 player 的那个。
+     不能只看人物表——同一本书里可以扮演不同的人。 */
+  const myAvatar = state?.avatarId ? (blueprint?.avatars ?? []).find((a) => a.id === state.avatarId) : undefined
+  const myTalent = myAvatar?.talents.find((t) => t.id === state?.talentId)
+  const player =
+    (myAvatar ? bible?.characters.find((c) => c.id === myAvatar.characterId) : undefined) ??
+    bible?.characters.find((c) => c.role === 'player') ??
+    bible?.characters[0] ??
+    null
+  /** 分镜里哪一句台词该写「你」 */
+  const youId = player?.id
 
   /* 属性与时钟以蓝图为准：不同书的世界观不一样，硬编码一套只会显示成 11/10 这种怪数。 */
   const statDefs =
@@ -432,6 +691,12 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     if (script?.length) return script
     return beatsOf({ passage: opening?.passage ?? [] })
   }, [latest, opening])
+
+  /* 正文原件：分镜只负责标注，真正打印出来的必须是这串原文 */
+  const livePassage = useMemo<string[]>(
+    () => latest?.passage ?? opening?.passage ?? [],
+    [latest, opening],
+  )
 
   /* 分栏翻页：整场正文放进一个 CSS 多栏容器，栏宽正好等于阅读区宽度、栏高等于一屏高度，
      浏览器自己把文字排进去，一栏就是一屏。这样不靠字数和行高估算，
@@ -733,9 +998,18 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                   <Avatar name={player.name} hue={player.hue} />
                   <div>
                     <div className="actor-name">{player.name}</div>
-                    <div className="muted small">{ROLE_LABELS[player.role] ?? player.role}</div>
+                    <div className="muted small">
+                      {state?.avatarId ? '你扮演的人' : ROLE_LABELS[player.role] ?? player.role}
+                    </div>
                   </div>
                 </div>
+                {/* 你带的这一手：它决定了你在哪类麻烦面前更稳，也解锁了别人看不见的选项 */}
+                {myTalent ? (
+                  <div className="talent-badge" title={myTalent.desc}>
+                    <span className="talent-badge-name">{myTalent.name}</span>
+                    <span className="talent-badge-blurb">{myTalent.blurb}</span>
+                  </div>
+                ) : null}
                 <div className="stats">
                   {statDefs.map((s, i) => (
                     <Meter
@@ -871,7 +1145,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                       {opening.hook}
                     </p>
                   ) : null}
-                  <Script beats={liveBeats} />
+                  <Script beats={liveBeats} passage={livePassage} you={youId} />
                   <NpcLines lines={curLines} paras={latest?.passage ?? opening?.passage ?? []} />
                 </div>
 
@@ -914,7 +1188,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
               {/* 量尺：同样宽度、同样字号的一份正文副本，只为了量出这一段有多高。 */}
               <div className="measure-flow" aria-hidden ref={measureRef}>
                 <div className="flow-col measure-col" style={{ ['--pad-x' as string]: `${padX}px` }}>
-                  <Script beats={liveBeats} />
+                  <Script beats={liveBeats} passage={livePassage} you={youId} />
                   <NpcLines lines={curLines} paras={latest?.passage ?? opening?.passage ?? []} />
                 </div>
               </div>
@@ -969,6 +1243,25 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
           </div>
         </main>
 
+        {pickerOpen && avatars.length ? (
+          <AvatarPicker
+            options={avatars}
+            avatarId={pendingAvatar}
+            talentId={pendingTalent}
+            onAvatar={(id) => {
+              setPendingAvatar(id)
+              /* 换人就得重选能力：每个人的能力不是同一套，默认先给第一个，
+                 免得玩家点了「换人」之后「走进这本书」还是灰的 */
+              const next = avatars.find((o) => o.avatar.id === id)
+              setPendingTalent(next?.talents[0]?.id ?? null)
+            }}
+            onTalent={setPendingTalent}
+            onBegin={() => void beginAs()}
+            onClose={() => setPickerOpen(false)}
+            busy={busy}
+          />
+        ) : null}
+
         {restartOpen ? (
           <Modal
             title="重新开始？"
@@ -1012,7 +1305,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                       你选了 <b>{t.choiceText}</b>
                     </div>
                   ) : null}
-                  <Script beats={beatsOf(t)} />
+                  <Script beats={beatsOf(t)} passage={t.passage} you={youId} />
                   <NpcLines lines={t.npcs} paras={t.passage} />
                   {t.check ? <CheckBlock check={t.check} /> : null}
                   <DeltaLine record={t} />

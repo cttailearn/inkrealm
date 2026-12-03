@@ -83,7 +83,7 @@ function speakerAtHead(head: string, roster: Roster): { name: string; id: string
 }
 
 /** 叙述：按句切，短句并成一条，避免「他。」这种一屏幕一个字。 */
-function narrationBeats(text: string, out: Beat[], prefix: string): void {
+function narrationBeats(text: string, out: Beat[], prefix: string, para: number): void {
   const clean = text.replace(/[ \t]+/g, ' ').trim()
   if (!clean) return
   const sentences = splitSentences(clean)
@@ -93,7 +93,7 @@ function narrationBeats(text: string, out: Beat[], prefix: string): void {
     const t = buf.trim()
     if (!t) return
     n += 1
-    out.push({ id: `${prefix}_v${n}`, kind: 'view', text: t, source: 'origin' })
+    out.push({ id: `${prefix}_v${n}`, kind: 'view', text: t, source: 'origin', para })
     buf = ''
   }
   for (const s of sentences) {
@@ -132,7 +132,7 @@ export function splitScript(scene: Scene, characters: Character[]): Beat[] {
     const nextHead = quoteOnly ? String(scene.passage[pi + 1] ?? '').trim().slice(0, 8) : ''
     while ((m = QUOTE.exec(p))) {
       found = true
-      narrationBeats(p.slice(cursor, m.index), out, prefix)
+      narrationBeats(p.slice(cursor, m.index), out, prefix, pi)
       const line = m[1].replace(/\s+/g, ' ').trim()
       const before = p.slice(Math.max(0, m.index - 32), m.index)
       const after = p.slice(m.index + m[0].length, m.index + m[0].length + 24)
@@ -152,13 +152,16 @@ export function splitScript(scene: Scene, characters: Character[]): Beat[] {
         id: `${prefix}_d${qn}`,
         kind: 'dialogue',
         text: line || truncate(m[0], 40),
-        ...(who ? { who: who.player ? '你' : who.name, characterId: who.id } : {}),
+        /* 这里只写人名，不写「你」：玩家可能扮演其中任何一个。
+           把「你」留到渲染层按当前存档的主角换算，同一份分镜才能被所有人复用。 */
+        ...(who ? { who: who.name, characterId: who.id } : {}),
+        para: pi,
         source: 'origin',
       })
       cursor = m.index + m[0].length
     }
-    if (!found) narrationBeats(p, out, prefix)
-    else narrationBeats(p.slice(cursor), out, prefix)
+    if (!found) narrationBeats(p, out, prefix, pi)
+    else narrationBeats(p.slice(cursor), out, prefix, pi)
   }
   return out
 }

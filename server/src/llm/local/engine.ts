@@ -35,6 +35,7 @@ type Payload = Record<string, unknown>
 const S = (v: unknown, d = '') => asString(v, d)
 const A = (v: unknown) => asStringArray(v)
 const N = (v: unknown, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+const rec = (v: unknown): Record<string, unknown> => asRecord(v) ?? {}
 
 const STAT_LABELS: Record<string, string> = { vigor: '元气', will: '心志', insight: '洞察', guile: '机变' }
 
@@ -648,8 +649,12 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genCharacters(payload))
     case 'cartographer':
       return JSON.stringify(genCartography(payload))
+    case 'avatar':
+      return JSON.stringify(genAvatars(payload))
     case 'level':
       return JSON.stringify(genLevel(payload))
+    case 'threads':
+      return JSON.stringify(genThreads(payload))
     case 'validate':
       return JSON.stringify(genValidation(payload))
     case 'adapt':
@@ -665,6 +670,302 @@ export function generateLocal(rawJson: string): string {
     default:
       return '……'
   }
+}
+
+/* ────────────────────────── avatar（谁可以被扮演） ────────────────────────── */
+
+/**
+ * 身份 → 能力库。
+ *
+ * 本地引擎最容易犯的错，是给四个人配上同一套「看穿谎言」——那样换主角就只剩
+ * 换名字。所以能力跟着身份走：守门人的本事是记住谁几点进来，游医的本事是
+ * 从气色上看出事，掌印的本事是让一份旧档自己开口。
+ *
+ * 每项：id 后缀、名字、一句话、描述、作用。作用里的 stat 用占位符 `{stat}`，
+ * 由调用方替换成这个人自己的强项，避免四个人的加成完全一样。
+ */
+const TALENT_BANK: Record<
+  string,
+  { key: string; name: string; blurb: string; desc: string; prefer: string; make: (s: string) => Record<string, unknown> }[]
+> = {
+  观星: [
+    { key: 'star', name: '认星', blurb: '抬头就知道现在是什么时辰', desc: '别人看天只看见云，{name}看的是云后面的位置。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'night', name: '熬得住夜', blurb: '整夜不睡也不糊涂', desc: '这行当里活下来的人，都欠了自己很多觉。', prefer: 'will', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+  ],
+  掌印: [
+    { key: 'seal', name: '认印', blurb: '一眼分得出真假印', desc: '印泥的厚薄、纸的纹理，{name}摸过太多份。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'ledger', name: '翻旧档', blurb: '知道该去哪一间找哪一页', desc: '库房里的灰会告诉{name}哪一摞没人动过。', prefer: 'guile', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+  ],
+  摆渡: [
+    { key: 'water', name: '听水', blurb: '听得出水底下有没有东西', desc: '{name}在水上待的年份比在岸上长。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'row', name: '一橹到岸', blurb: '再急的水也能把人送过去', desc: '天黑、起雾、有人追——{name}都摇过。', prefer: 'vigor', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+  ],
+  提举: [
+    { key: 'cargo', name: '验货', blurb: '一开箱就知道哪层是假的', desc: '报关单、压舱石、封条的位置，{name}都记得。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'men', name: '叫得动人', blurb: '一句话就能把人调过来', desc: '这城里的差役，多少都欠{name}一顿饭。', prefer: 'guile', make: () => ({ grant: { clocks: { renown: 1 }, flags: { has_backup: true } } }) },
+  ],
+  守门: [
+    { key: 'door', name: '记门', blurb: '记得每个人昨晚几时进来', desc: '门轴、脚印、灯油剩多少，{name}心里有一本账。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'stand', name: '不让过', blurb: '站定的时候没人推得动', desc: '这门{name}守了太久，早就知道怎么站。', prefer: 'vigor', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+  ],
+  行商: [
+    { key: 'price', name: '估价', blurb: '看一眼就知道值几两', desc: '被坑过太多次的人，最后都学会了先看货。', prefer: 'guile', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'network', name: '搭线', blurb: '总能找到愿意说一句的人', desc: '{name}的账本上，一半是钱，一半是人。', prefer: 'guile', make: () => ({ grant: { clocks: { renown: 1, danger: -1 } } }) },
+  ],
+  游医: [
+    { key: 'pulse', name: '搭脉', blurb: '从气色上看出瞒着的事', desc: '说什么都行，脉不会说谎。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'kit', name: '药囊', blurb: '手边总有一味用得上', desc: '药囊里的东西不多，但每一样{name}都掂过。', prefer: 'will', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+  ],
+  旧吏: [
+    { key: 'case', name: '翻案', blurb: '旧案里的那一页他一眼认出', desc: '当年经手过的人里，还剩{name}一个。', prefer: 'insight', make: (stat) => ({ bonus: { stat, value: 2 } }) },
+    { key: 'procedure', name: '按旧例', blurb: '照规矩办事就没人拦得住', desc: '规矩是死的，会用它的人是活的。', prefer: 'will', make: () => ({ grant: { flags: { knows_rules: true }, stats: { will: 1 } } }) },
+  ],
+}
+
+/** 这个人属于哪一类身份（用来挑能力库）。 */
+function archetypeOf(title: string): string {
+  for (const key of Object.keys(TALENT_BANK)) if (title.includes(key)) return key
+  return ''
+}
+
+/** 不落在任何身份上的人：给一套「通用但差得开」的能力。 */
+const GENERIC_TALENTS = [
+  { key: 'hard', name: '扛得住', blurb: '挨过一次又一次，还站着', desc: '{name}不是没受过伤，是没停下来。', prefer: 'vigor', make: (stat: string) => ({ bonus: { stat, value: 2 } }) },
+  { key: 'patient', name: '等得起', blurb: '别人急的时候他不急', desc: '急着动手的人，先输一半。', prefer: 'will', make: (stat: string) => ({ bonus: { stat, value: 2 } }) },
+  { key: 'sharp', name: '记得住', blurb: '只听过一次的名字也不忘', desc: '{name}脑子里存着一堆别人随口说过的话。', prefer: 'insight', make: (stat: string) => ({ bonus: { stat, value: 2 } }) },
+]
+
+/**
+ * 主角铸形师的离线版。
+ *
+ * 挑人不看戏份看「有没有得选」：一个手上带旧疤、心里有秘密、开口就要价的人，
+ * 比一个从头到尾都在被动挨打的主角更值得扮演。所以这里优先挑
+ * title / secret / voice 都写得具体的角色，再按 role 补一个对立面。
+ *
+ * 能力全部从这本书真实存在的属性键与物件里长出来，不加任何本书没有的数值。
+ */
+function genAvatars(p: Payload): { avatars: unknown[] } {
+  const characters = asArray<Record<string, unknown>>(p['characters'])
+  const items = asArray<Record<string, unknown>>(p['items'])
+  const stats = asArray<Record<string, unknown>>(p['stats'])
+  const clocks = asArray<Record<string, unknown>>(p['clocks'])
+  const statKeys = stats.map((s) => S(s['key'])).filter(Boolean)
+  const clockKeys = clocks.map((s) => S(s['key'])).filter(Boolean)
+  const fallbackStats = statKeys.length ? statKeys : ['vigor', 'will', 'insight', 'guile']
+  const rng = seeded(`${S(p['title'])}:avatar`)
+
+  /* 排序：先按「这个人有没有具体的东西可拿」，再按角色分布取人 */
+  const scored = characters
+    .map((c) => {
+      let score = 0
+      if (S(c['secret'])) score += 2
+      if (S(c['title'])) score += 1
+      if (S(rec(c['personality'])['voice'])) score += 1
+      if (S(c['role']) === 'player') score += 3
+      return { c, score }
+    })
+    .sort((a, b) => b.score - a.score)
+
+  const picked: Record<string, unknown>[] = []
+  const usedChar = new Set<string>()
+  for (const { c } of scored) {
+    if (picked.length >= 4) break
+    const id = S(c['id'])
+    if (!id || usedChar.has(id)) continue
+    usedChar.add(id)
+    picked.push(c)
+  }
+  if (picked.length < 2) return { avatars: [] }
+
+  const names = picked.map((c) => S(c['name']))
+  const statLabel = (key: string) => STAT_LABELS[key] ?? key
+
+  const avatars = picked.map((c, i) => {
+    const name = S(c['name'], `第${i + 1}个人`)
+    const title = S(c['title'], '来历不明的人')
+    const appearance = S(c['appearance'])
+    const motivation = S(c['motivation'], '想弄清楚一件事')
+    const other = names.filter((n) => n !== name)
+
+    /* 这个人的强项：按人物卡的数值取最高的一项，能力加成落在它上面才有说服力 */
+    const sheet = rec(c['stats'])
+    const CARD_TO_SYS: Record<string, string> = { 武略: 'vigor', 心性: 'will', 识见: 'insight', 机变: 'guile' }
+    let best = ''
+    let bestVal = -1
+    for (const [card, sys] of Object.entries(CARD_TO_SYS)) {
+      const v = N(sheet[card], 0)
+      if (v > bestVal && fallbackStats.includes(sys)) {
+        bestVal = v
+        best = sys
+      }
+    }
+    const main = best || fallbackStats[i % fallbackStats.length]!
+    const second = fallbackStats.find((k) => k !== main) ?? main
+    const clock = clockKeys.length ? clockKeys[i % clockKeys.length]! : 'danger'
+    const gift = items.length ? items[i % items.length]! : null
+
+    /* 能力跟着身份走：同样一套模板，换个人名与强项就是另一种活法。
+       加值落在「这项能力本该用到的那一维」上——记门靠的是眼力，不是体力。 */
+    const bank = TALENT_BANK[archetypeOf(title)] ?? GENERIC_TALENTS
+    const talents: Record<string, unknown>[] = bank.slice(0, 2).map((tpl) => {
+      const stat = fallbackStats.includes(tpl.prefer) ? tpl.prefer : main
+      return {
+        id: `tal_${i + 1}_${tpl.key}`,
+        name: tpl.name,
+        blurb: tpl.blurb,
+        desc: tpl.desc.replace(/\{name\}/g, name),
+        ...tpl.make(stat),
+      }
+    })
+    /* 第三项永远留给「物件」：道具是这本书真实有的东西，带着它比再加一条属性更像一回事。
+       但一件器物得真的是器物——人名绝不能跑到这里来（否则会出现「随身带着沈砚」）。 */
+    const giftName = gift ? S(gift['name']) : ''
+    const giftOk = Boolean(gift) && giftName.length >= 2 && !names.some((n) => n.includes(giftName) || giftName.includes(n))
+    if (giftOk && gift) {
+      talents.push({
+        id: `tal_${i + 1}_keepsake`,
+        name: `随身带着${giftName}`,
+        blurb: '开局就有一件用得上的东西',
+        desc: `${S(gift['desc'], '一直带在身上')}——它不是护身符，是${name}还没放下的那件事。`,
+        grant: { inventoryAdd: [{ itemId: S(gift['id']), qty: 1 }] },
+      })
+    } else if (talents.length < 3) {
+      /* 没有可带的东西时补一条「这个人暗地里练过的一手」。
+         它刻意不做成检定加值——三格里两格都在加同一类数值，选择就变成假的。
+         一次性把某一维垫高，是另一种重量：它救不了这一掷，但它让后面每一掷都松一点。 */
+      talents.push({
+        id: `tal_${i + 1}_grit`,
+        name: '暗地里练过',
+        blurb: `${statLabel(second)}比看上去结实`,
+        desc: `${name}没跟人提过这件事，但一到要用的地方就看出来了。`,
+        grant: { stats: { [second]: 2 } },
+      })
+    }
+
+    /* 处境要写「他此刻站在哪里」，不是重复他的说话方式 */
+    const situation = appearance
+      ? `${title}。${appearance}`
+      : `${title}。${name}站在这里，${clockKeys.length ? '像在等一个不会来的人' : '不急着开口'}。`
+
+    return {
+      id: `av_${i + 1}`,
+      characterId: S(c['id']),
+      situation,
+      drive: motivation,
+      stats: { [main]: 1 },
+      ...(gift ? { items: [S(gift['id'])] } : {}),
+      ...(other.length ? { focus: other.slice(0, 2) } : {}),
+      talents,
+    }
+  })
+
+  return { avatars }
+}
+
+/* ────────────────────────── threads（按主角织专属分支） ────────────────────────── */
+
+/**
+ * 人物支线编织师的离线版。
+ *
+ * 每个主角在若干场里各得 1 条只有他能走的路。这条路的「专属感」不靠文案，
+ * 靠三件事：它指向一个真实存在的场景、它带 requires.avatar、它做的事
+ * 与这个人的身份有关（管账的翻账册、守门的看脚印、摆渡的听水声）。
+ */
+function genThreads(p: Payload): { threads: unknown[]; note: string } {
+  const avatars = asArray<Record<string, unknown>>(p['avatars'])
+  const scenes = asArray<Record<string, unknown>>(p['scenes'])
+  const characters = asArray<Record<string, unknown>>(p['characters'])
+  const stats = asArray<Record<string, unknown>>(p['stats'])
+  const clocks = asArray<Record<string, unknown>>(p['clocks'])
+  const statKeys = stats.map((s) => S(s['key'])).filter(Boolean)
+  const clockKeys = clocks.map((s) => S(s['key'])).filter(Boolean)
+  const statLabel = (key: string) => STAT_LABELS[key] ?? key
+  const byCharId = new Map(characters.map((c) => [S(c['id']), c]))
+
+  if (!avatars.length || scenes.length < 2) {
+    return { threads: [], note: '这本书的主角或场景还不够，没织专属支线。' }
+  }
+
+  const sceneIds = scenes.map((s) => S(s['id'])).filter(Boolean)
+  const byScene = new Map(scenes.map((s) => [S(s['id']), s]))
+  const threads: unknown[] = []
+  const usedText = new Set<string>(
+    scenes.flatMap((s) => asArray<Record<string, unknown>>(s['branches']).map((b) => S(b['text']))).filter(Boolean),
+  )
+
+  /** 每一类身份有自己「第一个想到要做的事」，这是专属感的来源。 */
+  const VERB: Record<string, string[]> = {
+    观星: ['抬头对一次星位', '把星图摊开核一遍', '摸黑走到能看见天的地方'],
+    掌印: ['调出那一年的旧档', '按规矩盖一个印', '翻出压在箱底的契书'],
+    摆渡: ['听一听水声不对在哪', '把船缆重新系一遍', '沿水边往上走一段'],
+    提举: ['查一查这批货的来路', '把市舶司的人叫来问话', '翻那本被改过的账'],
+    守门: ['问清他昨夜几时进来', '去看门轴上有没有新痕', '把人留在门房里'],
+    行商: ['先算这笔账划不划算', '把货单拿出来对一遍', '托人打听这号人'],
+    游医: ['看他手背上的颜色', '问一句他最近睡得怎样', '把药囊摊开'],
+    旧吏: ['翻旧案里的那一页', '按旧例问一句话', '找人打听他当年的差事'],
+  }
+  const verbFor = (title: string): string[] => {
+    for (const [key, verbs] of Object.entries(VERB)) if (title.includes(key)) return verbs
+    return ['先一步插进去', '绕到后面看一眼', '不问，直接做']
+  }
+
+  for (const a of avatars) {
+    const avatarId = S(a['id'])
+    const charId = S(a['characterId'])
+    const person = byCharId.get(charId)
+    const name = S(person?.['name'], '这个人')
+    const title = S(person?.['title'], '')
+    const verbs = verbFor(title)
+
+    /* 每个主角织 2 条，分布在不同的场，尽量落在前中段（后面玩家可能已经走岔了） */
+    const slots = scenes.length <= 3 ? [0, 1] : [0, Math.floor(scenes.length / 2)]
+    slots.forEach((slot, k) => {
+      const scene = scenes[slot]
+      if (!scene) return
+      const selfId = S(scene['id'])
+      const nextIdx = Math.min(sceneIds.length - 1, slot + 1)
+      const to = sceneIds[nextIdx] ?? sceneIds[0]
+      if (!to) return
+      const stat = statKeys.length ? statKeys[(k + avatarIndex(avatars, a)) % statKeys.length]! : 'insight'
+      const clock = clockKeys.length ? clockKeys[k % clockKeys.length]! : 'danger'
+      const verb = verbs[k % verbs.length]!
+      const target = sceneIds[Math.min(sceneIds.length - 1, slot + 2)] ?? to
+      const text = `${verb}`
+      if (usedText.has(text)) return
+      usedText.add(text)
+
+      threads.push({
+        sceneId: selfId,
+        branches: [
+          {
+            id: `br_th_${avatarId}_${k}`,
+            text,
+            intent: k === 0 ? '用本行的法子' : '不必声张',
+            kind: k === 0 ? 'side' : 'secret',
+            to: k === 0 ? to : target,
+            requires: { avatar: avatarId },
+            hint: `只有${name}会先想到这一步`,
+            check: { stat, dc: 8 + Math.floor(seeded(`${selfId}:${avatarId}:${k}`)() * 5) },
+            effects: { stats: { [stat]: 1 }, flags: { [`thread_${avatarId}_${k}`]: true } },
+            failEffects: { clocks: { [clock]: 1 } },
+          },
+        ],
+      })
+    })
+  }
+
+  return {
+    threads,
+    note: threads.length
+      ? `本地引擎给 ${avatars.length} 个主角织了 ${threads.length} 场专属支线。接真实模型可以让它读着原文再想几条。`
+      : '没找到合适的地方织专属支线。',
+  }
+}
+
+/** 主角在名单里的序号，用来错开属性与身份的搭配。 */
+function avatarIndex(avatars: unknown[], a: unknown): number {
+  const i = avatars.indexOf(a)
+  return i < 0 ? 0 : i
 }
 
 /** 本地引擎不做「改写原文」这件事：改编要求由真实模型在同一套 from→to 协议下执行。 */

@@ -124,13 +124,17 @@ function extractPlaces(text: string, min: number, limit: number): TermCount[] {
 }
 
 /** 按后缀抽器物 / 势力 */
-function extractBySuffix(text: string, suffix: string, min: number, limit: number): TermCount[] {
+function extractBySuffix(text: string, suffix: string, min: number, limit: number, block?: Set<string>): TermCount[] {
   const map = new Map<string, number>()
   const re = new RegExp(`([${CJK}]{1,4}(?:${suffix}))`, 'g')
+  const blocked = block ? [...block] : []
   for (const m of text.matchAll(re)) {
     const raw = m[1]!
     if (PERSON_STOP.has(raw) || NAME_STOP.has(raw)) continue
     if (!isCleanCjk(raw, 2, 5)) continue
+    /* 人名地名里也有以「砚」「云」「盘」收尾的字，不当心就会把沈砚收成一件器物、
+       把顾云桡截成「顾云」。凡是与已知人名地名互相包含的，一律不是器物。 */
+    if (blocked.some((b) => b.includes(raw) || raw.includes(b))) continue
     bump(map, raw)
   }
   return toSorted(map, min, limit)
@@ -162,8 +166,10 @@ export function analyzeNovel(text: string): Analysis {
 
   const names = extractNames(clean, min)
   const places = extractPlaces(clean, min, 10)
-  const artifacts = extractBySuffix(clean, ITEM_SUFFIX, min, 8)
-  const orgs = extractBySuffix(clean, ORG_SUFFIX, min, 6)
+  /* 器物与势力要避开人名地名：这本书里「沈砚」是一个人的名字，不是一方砚台 */
+  const known = new Set([...names.slice(0, 8).map((n) => n.name), ...places.slice(0, 10).map((p) => p.name)])
+  const artifacts = extractBySuffix(clean, ITEM_SUFFIX, min, 8, known)
+  const orgs = extractBySuffix(clean, ORG_SUFFIX, min, 6, known)
 
   const scores = GENRE_MAP.map((g) => ({
     name: g.name,

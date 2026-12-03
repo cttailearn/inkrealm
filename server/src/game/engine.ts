@@ -7,6 +7,9 @@
  */
 
 import type {
+  Avatar,
+  AvatarOption,
+  AvatarPick,
   Blueprint,
   Branch,
   BranchRequirement,
@@ -19,8 +22,10 @@ import type {
   NpcLine,
   Scene,
   StateDelta,
+  Talent,
   WorldBible,
 } from '../../../shared/types.ts'
+import { talentSummary } from '../../../shared/types.ts'
 import { clamp, seeded } from '../util/misc.ts'
 
 /** 人物卡上的四维 → 玩法数值。角色卡写的是汉语，玩法用英文 key。 */
@@ -28,14 +33,29 @@ const STAT_MAP: Record<string, string> = { 武略: 'vigor', 心性: 'will', 识�
 
 export const MAX_TURNS = 240
 
-export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
+/**
+ * 开局。
+ *
+ * `pick` 是玩家在书店里挑的那个人与那项能力。它决定两件事：
+ * 一开始你手里有多少本事（人物卡 + 主角加成 + 能力的一次性加成），
+ * 以及这台机器知道「你是谁」——之后所有人的专属选项都靠这个判断。
+ *
+ * 不传 `pick` 时退回老行为（扮演人物表里那个 role === 'player' 的人），
+ * 这样旧存档和没铸出主角的书都还能玩。
+ */
+export function initState(bible: WorldBible, blueprint: Blueprint, pick?: AvatarPick): GameState {
   const opening = blueprint.scenes.find((s) => s.id === blueprint.opening.sceneId) ?? blueprint.scenes[0]
   const stats: Record<string, number> = {}
-  for (const def of blueprint.systems.stats) stats[def.key] = def.start
+  /* start 缺席时按 0 起：模型给的属性表未必每一条都写了起始值，
+     留成 undefined 会让左栏显示成「undefined/10」，也会让后面所有加法变成 NaN。 */
+  for (const def of blueprint.systems.stats) stats[def.key] = def.start ?? 0
   const clocks: Record<string, number> = {}
-  for (const def of blueprint.systems.clocks) clocks[def.key] = def.start
+  for (const def of blueprint.systems.clocks) clocks[def.key] = def.start ?? 0
 
-  const player = bible.characters.find((c) => c.role === 'player') ?? bible.characters[0]
+  const avatar = pick ? (blueprint.avatars ?? []).find((a) => a.id === pick.avatarId) : undefined
+  const talent = avatar ? avatar.talents.find((t) => t.id === pick?.talentId) : undefined
+  const player = playerCharacter(bible, blueprint, { avatarId: avatar?.id })
+
   if (player) {
     for (const [cn, key] of Object.entries(STAT_MAP)) {
       const def = blueprint.systems.stats.find((s) => s.key === key)
@@ -46,9 +66,14 @@ export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
       }
     }
   }
+  /* 主角加成：同一个配角被写成主角时，该有他的一点底子 */
+  for (const [key, value] of Object.entries(avatar?.stats ?? {})) {
+    const def = blueprint.systems.stats.find((s) => s.key === key)
+    if (def) stats[key] = clamp((stats[key] ?? def.start) + value, def.min, def.max)
+  }
 
   const agenda = opening ? [opening.objective] : []
-  return {
+  const state: GameState = {
     turn: 0,
     actId: opening?.actId ?? blueprint.acts[0]?.id ?? 'act_1',
     sceneId: opening?.id ?? blueprint.scenes[0]?.id ?? 'scene_1',
@@ -61,7 +86,70 @@ export function initState(bible: WorldBible, blueprint: Blueprint): GameState {
     agenda,
     foreshadow: [],
     visitedScenes: opening ? [opening.id] : [],
+    ...(avatar ? { avatarId: avatar.id } : {}),
+    ...(talent ? { talentId: talent.id } : {}),
   }
+
+  /* 主角自带的物件与「非要走不可」的那件事 */
+  for (const id of avatar?.items ?? []) state.inventory.push({ itemId: id, qty: 1 })
+  if (avatar?.drive) state.agenda = [avatar.drive, ...state.agenda].slice(0, 5)
+
+  /* 能力的一次性加成在这里落地——只落一次，所以只在开局算 */
+  const granted = talent?.grant ? applyDelta(state, talent.grant, blueprint) : state
+  return granted
+}
+
+/** 当前扮演的人：主角铸形给的人优先，否则退回人物表里标了 player 的那个。 */
+export function playerCharacter(bible: WorldBible, blueprint: Blueprint, pick?: { avatarId?: string | undefined }): Character | undefined {
+  const avatar = pick?.avatarId ? (blueprint.avatars ?? []).find((a) => a.id === pick.avatarId) : undefined
+  if (avatar) {
+    const found = bible.characters.find((c) => c.id === avatar.characterId)
+    if (found) return found
+  }
+  return bible.characters.find((c) => c.role === 'player') ?? bible.characters[0]
+}
+
+/** 存档里记着的主角，取回它的完整定义。 */
+export function avatarOf(blueprint: Blueprint, state: GameState): Avatar | undefined {
+  if (!state.avatarId) return undefined
+  return (blueprint.avatars ?? []).find((a) => a.id === state.avatarId)
+}
+
+/** 存档里记着的能力。 */
+export function talentOf(blueprint: Blueprint, state: GameState): Talent | undefined {
+  const avatar = avatarOf(blueprint, state)
+  if (!avatar || !state.talentId) return undefined
+  return avatar.talents.find((t) => t.id === state.talentId)
+}
+
+/** 能力给某一维检定的常驻加值。 */
+export function talentBonus(blueprint: Blueprint, state: GameState, stat: string): number {
+  const talent = talentOf(blueprint, state)
+  return talent?.bonus && talent.bonus.stat === stat ? talent.bonus.value : 0
+}
+
+/**
+ * 开局可选的名单：给前端的「选人」页面用。
+ *
+ * 能力的一句话说明（`summary`）在这里算好，因为前端不该重复实现一遍
+ * 「这条能力到底改了什么」——那是规则层的事。
+ */
+export function avatarOptions(bible: WorldBible, blueprint: Blueprint): AvatarOption[] {
+  const avatars = blueprint.avatars ?? []
+  return avatars.map((a) => {
+    const person = bible.characters.find((c) => c.id === a.characterId)
+    return {
+      avatar: a,
+      name: person?.name ?? a.characterId,
+      hue: person?.hue ?? 30,
+      title: person?.title ?? '',
+      appearance: person?.appearance ?? '',
+      talents: a.talents.map((t) => ({
+        ...t,
+        summary: talentSummary(t, blueprint.systems.stats, blueprint.systems.clocks, bible.items),
+      })),
+    }
+  })
 }
 
 export function statDefs(blueprint: Blueprint) {
@@ -108,6 +196,8 @@ export function exitChoices(blueprint: Blueprint, state: GameState): Choice[] {
 /** 条件是否满足；不满足时返回一句给玩家看的理由。 */
 export function requirementGap(state: GameState, req: BranchRequirement | undefined): string | null {
   if (!req) return null
+  if (req.avatar && req.avatar !== state.avatarId) return '你不是那个人'
+  if (req.talent && req.talent !== state.talentId) return '你没学过这一手'
   if (req.stat && req.min !== undefined) {
     const value = state.stats[req.stat] ?? 0
     if (value < req.min) return `${statLabel(req.stat)}不足 ${req.min}（你现在 ${value}）`
@@ -118,12 +208,22 @@ export function requirementGap(state: GameState, req: BranchRequirement | undefi
   return null
 }
 
-/** 当前场景的选项，附带可用性与检定信息。 */
+/**
+ * 当前场景的选项，附带可用性与检定信息。
+ *
+ * 两类门槛在界面上的待遇不一样：
+ * - `requires.avatar` 不匹配：**这条根本不出现**。你不是那个人，
+ *   就不该看见那条路的影子——摆一排灰选项只会让玩家觉得自己玩错了人。
+ * - `requires.talent` 不匹配：**灰显 + 说清理由**。能力是自己选的，
+ *   取舍必须看得见，否则玩家不知道自己错过了什么。
+ */
 export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] {
   const here = currentScene(blueprint, state)
-  return (here.branches ?? []).slice(0, 6).map((b) => {
+  const out: Choice[] = []
+  for (const b of here.branches ?? []) {
+    if (b.requires?.avatar && b.requires.avatar !== state.avatarId) continue
     const gap = requirementGap(state, b.requires)
-    return {
+    out.push({
       id: b.id,
       text: b.text,
       intent: b.intent,
@@ -131,13 +231,24 @@ export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] 
       locked: Boolean(gap),
       ...(gap ? { hint: b.hint || gap } : b.hint ? { hint: b.hint } : {}),
       ...(b.check ? { check: { stat: b.check.stat, label: statLabel(b.check.stat), dc: b.check.dc } } : {}),
-    }
-  })
+    })
+    if (out.length >= 6) break
+  }
+  return out
 }
 
+/**
+ * 找到一条选项。
+ *
+ * 这里也要挡住「不是你的那条路」：`branchChoices` 只是不显示，
+ * 但请求是可以伪造的——规则必须在服务端说最后一句。
+ */
 export function findBranch(blueprint: Blueprint, state: GameState, branchId: string): Branch | undefined {
   const here = currentScene(blueprint, state)
-  return (here.branches ?? []).find((b) => b.id === branchId)
+  const branch = (here.branches ?? []).find((b) => b.id === branchId)
+  if (!branch) return undefined
+  if (branch.requires?.avatar && branch.requires.avatar !== state.avatarId) return undefined
+  return branch
 }
 
 export interface RollOptions {
@@ -146,14 +257,16 @@ export interface RollOptions {
   stat: string
   dc: number
   state: GameState
+  /** 主角能力带来的常驻加值 */
+  bonus?: number
 }
 
 /** 20 面骰 + 属性修正 vs 难度。属性越高越稳，但永远有翻车的可能。 */
-export function roll({ seed, stat, dc, state }: RollOptions): CheckOutcome {
+export function roll({ seed, stat, dc, state, bonus = 0 }: RollOptions): CheckOutcome {
   const rng = seeded(seed)
   const roll = 1 + Math.floor(rng() * 20)
   const value = state.stats[stat] ?? 5
-  const total = roll + Math.round(value / 2)
+  const total = roll + Math.round(value / 2) + bonus
   const success = roll === 20 ? true : roll === 1 ? false : total >= dc
   const label = statLabel(stat)
   return {
@@ -163,6 +276,7 @@ export function roll({ seed, stat, dc, state }: RollOptions): CheckOutcome {
     dc,
     total,
     success,
+    ...(bonus ? { bonus } : {}),
     note: roll === 20 ? '天命站在你这边。' : roll === 1 ? '最坏的那种可能发生了。' : success ? '勉强撑住。' : '差了一口气。',
   }
 }
@@ -314,11 +428,12 @@ export function stateBrief(bible: WorldBible, blueprint: Blueprint, state: GameS
   }
 }
 
-/** 参与本回合的 NPC：场景在场者 + 司命点名的人。 */
+/** 参与本回合的 NPC：场景在场者 + 司命点名的人。主角本人不在其中。 */
 export function npcPool(bible: WorldBible, blueprint: Blueprint, state: GameState, activated: string[]): Character[] {
   const here = currentScene(blueprint, state)
   const ids = new Set([...here.participants, ...activated])
-  ids.delete(bible.characters.find((c) => c.role === 'player')?.id ?? '')
+  const me = playerCharacter(bible, blueprint, { avatarId: state.avatarId })
+  if (me) ids.delete(me.id)
   const out: Character[] = []
   for (const id of ids) {
     const c = character(bible, id)

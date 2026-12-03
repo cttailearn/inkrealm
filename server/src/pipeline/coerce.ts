@@ -8,6 +8,7 @@
 
 import type {
   Act,
+  Avatar,
   Blueprint,
   Branch,
   Character,
@@ -19,6 +20,7 @@ import type {
   Scene,
   StateDelta,
   StatDef,
+  Talent,
   WorldCore,
   WorldRule,
 } from '../../../shared/types.ts'
@@ -496,6 +498,8 @@ export function coerceBranch(raw: unknown, index: number): Branch | null {
     ...(s(req['flag']) ? { flag: s(req['flag']).slice(0, 40) } : {}),
     ...(s(req['item']) ? { item: s(req['item']).slice(0, 40) } : {}),
     ...(s(req['visited']) ? { visited: s(req['visited']).slice(0, 40) } : {}),
+    ...(s(req['avatar']) ? { avatar: s(req['avatar']).slice(0, 40) } : {}),
+    ...(s(req['talent']) ? { talent: s(req['talent']).slice(0, 40) } : {}),
   }
   const check = rec(b['check'])
   const checkStat = s(check['stat'])
@@ -608,5 +612,218 @@ export function coerceDelta(raw: Record<string, unknown>): StateDelta {
   const note = s(raw['note'])
   if (note) delta.note = note.slice(0, 160)
   return delta
+}
+
+/* ─────────────────────────── 主角与能力 ─────────────────────────── */
+
+/** 校验主角时要用到的「这本书里真实存在的东西」。 */
+export interface AvatarContext {
+  characters: Character[]
+  items: Item[]
+  /** 合法属性键（systems.stats） */
+  statKeys: string[]
+  /** 合法时钟键（systems.clocks） */
+  clockKeys: string[]
+  /** 全部场景 id，用于校验 unlocks 指向的分支所属场景 */
+  sceneIds?: string[]
+  /** 已有分支 id，用于校验 unlocks 是否真的解锁得到东西 */
+  branchIds?: string[]
+  /** 某个属性键的合理下限，避免把能力写成「洞察 +9」 */
+  maxBonus?: number
+}
+
+/** 能力的数值必须是「小」的：一项能力给一点改变，不是给一次翻盘。 */
+function smallDelta(raw: unknown, ctx: AvatarContext): StateDelta | undefined {
+  const src = rec(raw)
+  if (!Object.keys(src).length) return undefined
+  const delta = coerceDelta(src)
+  const statKeys = new Set(ctx.statKeys)
+  const clockKeys = new Set(ctx.clockKeys)
+  if (delta.stats) {
+    const kept: Record<string, number> = {}
+    for (const [k, v] of Object.entries(delta.stats)) {
+      /* 只认这本书里真的有的属性键：模型编一个「luck」出来，界面上就没地方显示它 */
+      if (statKeys.has(k) && v !== 0) kept[k] = clamp(v, -3, 3)
+    }
+    if (Object.keys(kept).length) delta.stats = kept
+    else delete delta.stats
+  }
+  if (delta.clocks) {
+    const kept: Record<string, number> = {}
+    for (const [k, v] of Object.entries(delta.clocks)) {
+      if (clockKeys.has(k) && v !== 0) kept[k] = clamp(v, -2, 2)
+    }
+    if (Object.keys(kept).length) delta.clocks = kept
+    else delete delta.clocks
+  }
+  /* 能力和道具只在「这本书真的有这件东西」时才成立 */
+  if (delta.inventoryAdd) {
+    const itemIds = new Set(ctx.items.map((it) => it.id))
+    const kept = delta.inventoryAdd.filter((x) => itemIds.has(x.itemId))
+    if (kept.length) delta.inventoryAdd = kept
+    else delete delta.inventoryAdd
+  }
+  return Object.keys(delta).length ? delta : undefined
+}
+
+function coerceTalent(raw: unknown, index: number, ctx: AvatarContext, usedIds: Set<string>): Talent | null {
+  const t = rec(raw)
+  const blurb = s(t['blurb']).slice(0, 60)
+  const name = s(t['name']).slice(0, 20)
+  /* 既没有名字也没有一句话解释的能力，玩家在选择界面上看不到任何信息 */
+  if (!name && !blurb) return null
+  let id = s(t['id']).slice(0, 40) || `tal_${index + 1}`
+  if (usedIds.has(id)) id = `${id}_${index + 1}`
+  usedIds.add(id)
+
+  const statKeys = new Set(ctx.statKeys)
+  const bonusRaw = rec(t['bonus'])
+  const bonusStat = s(bonusRaw['stat'])
+  const bonusValue = Math.round(n(bonusRaw['value'], 0))
+  const bonus =
+    statKeys.has(bonusStat) && bonusValue !== 0
+      ? { stat: bonusStat, value: clamp(bonusValue, 1, Math.max(1, ctx.maxBonus ?? 3)) }
+      : undefined
+
+  const grant = smallDelta(t['grant'], ctx)
+
+  /* unlocks 只保留真实存在的分支 id：写了却解锁不到东西，是最伤人的空头能力 */
+  const knownBranches = ctx.branchIds ? new Set(ctx.branchIds) : null
+  const unlocks = strList(t['unlocks'], 6).filter((x) => (knownBranches ? knownBranches.has(x) : true))
+
+  if (!bonus && !grant && !unlocks.length) return null
+
+  return {
+    id,
+    name: name || blurb.slice(0, 8),
+    blurb: blurb || name,
+    desc: s(t['desc']).slice(0, 300) || blurb || name,
+    ...(grant ? { grant } : {}),
+    ...(bonus ? { bonus } : {}),
+    ...(unlocks.length ? { unlocks } : {}),
+  }
+}
+
+/**
+ * 校验「可以扮演的人」。
+ *
+ * 三件必须由代码兜底的事：
+ * 1. characterId 必须真的在人物表里——主角的名字要出现在原文里，否则「忠于原文」就是假的。
+ * 2. 一项能力都不成立的人不能进候选（玩家点了会发现什么都没发生）。
+ * 3. 至少两个人，否则「选择主角」这个功能等于不存在。
+ */
+export function coerceAvatars(raw: Record<string, unknown>, ctx: AvatarContext): Avatar[] | null {
+  const arr = Array.isArray(raw) ? raw : list(rec(raw)['avatars'])
+  const byId = new Map(ctx.characters.map((c) => [c.id, c]))
+  const usedCharIds = new Set<string>()
+  const usedTalentIds = new Set<string>()
+  const usedAvatarIds = new Set<string>()
+  const out: Avatar[] = []
+
+  for (const entry of arr) {
+    if (out.length >= 5) break
+    const a = rec(entry)
+    const characterId = s(a['characterId'])
+    if (!characterId || !byId.has(characterId) || usedCharIds.has(characterId)) continue
+    let avatarId = s(a['id']).slice(0, 40) || `av_${out.length + 1}`
+    if (usedAvatarIds.has(avatarId)) avatarId = `${avatarId}_${out.length + 1}`
+
+    const talentArr = list(a['talents'])
+    const talents: Talent[] = []
+    for (let i = 0; i < talentArr.length && talents.length < 3; i++) {
+      const t = coerceTalent(talentArr[i], usedTalentIds.size, ctx, usedTalentIds)
+      if (t) talents.push(t)
+    }
+    /* 没有一项能力立得住的人不做候选：选了他会发现「能力」这一栏是空的 */
+    if (!talents.length) continue
+
+    const stats: Record<string, number> = {}
+    const statKeys = new Set(ctx.statKeys)
+    for (const [k, v] of Object.entries(rec(a['stats']))) {
+      const num = Math.round(n(v, 0))
+      if (statKeys.has(k) && num !== 0) stats[k] = clamp(num, -3, 3)
+    }
+    const itemIds = new Set(ctx.items.map((it) => it.id))
+    const items = strList(a['items'], 4).filter((x) => itemIds.has(x))
+    const focusIds = new Set(byId.keys())
+    const focus = strList(a['focus'], 4).filter((x) => focusIds.has(x) && x !== characterId)
+
+    usedCharIds.add(characterId)
+    usedAvatarIds.add(avatarId)
+    out.push({
+      id: avatarId,
+      characterId,
+      situation: s(a['situation']).slice(0, 200) || byId.get(characterId)?.appearance.slice(0, 60) || '',
+      drive: s(a['drive']).slice(0, 160) || byId.get(characterId)?.motivation.slice(0, 60) || '',
+      ...(Object.keys(stats).length ? { stats } : {}),
+      ...(items.length ? { items } : {}),
+      ...(focus.length ? { focus } : {}),
+      talents,
+    })
+  }
+
+  /* 一个人还不够「选」：这种情况下退回老行为（系统按 role 推一个默认主角） */
+  return out.length >= 2 ? out : null
+}
+
+/** 人物支线编织师的一批产出：每个场景追加几条专属分支。 */
+export interface ThreadOut {
+  sceneId: string
+  branches: Branch[]
+}
+
+export interface ThreadResult {
+  threads: ThreadOut[]
+  note: string
+}
+
+/**
+ * 校验「人物专属分支」。
+ *
+ * 与普通分支不同，这里有一条额外的硬约束：**必须有 requires.avatar 或 requires.talent**。
+ * 没有限定的分支等于人人都能走，那是关卡设计师的活；混进来只会让「不同主角玩出
+ * 不同的故事」这个承诺悄悄失效。
+ */
+export function coerceThreads(
+  raw: Record<string, unknown>,
+  ctx: AvatarContext & { sceneIds: string[]; existingText?: Set<string>; avatarIds?: string[] },
+): ThreadResult | null {
+  const sceneIds = new Set(ctx.sceneIds)
+  const avatarIds = ctx.avatarIds?.length ? new Set(ctx.avatarIds) : null
+  const arr = Array.isArray(raw) ? raw : list(raw['threads'])
+  const threads: ThreadOut[] = []
+  const seenText = new Set(ctx.existingText ?? [])
+  const seenBranchIds = new Set<string>()
+
+  for (const entry of arr) {
+    const t = rec(entry)
+    const sceneId = s(t['sceneId'])
+    if (!sceneId || !sceneIds.has(sceneId)) continue
+    const branches: Branch[] = []
+    for (const b of list(t['branches'])) {
+      const parsed = coerceBranch(b, seenBranchIds.size)
+      if (!parsed) continue
+      if (!sceneIds.has(parsed.to)) continue
+      const req = rec(rec(b)['requires'])
+      const reqAvatar = s(req['avatar'])
+      const reqTalent = s(req['talent'])
+      /* 没有限定主角/能力的「专属分支」不是专属分支，交给关卡设计师那边去 */
+      if (!reqAvatar && !reqTalent) continue
+      /* 指向不存在的主角，等于一条谁也走不了的路 */
+      if (reqAvatar && avatarIds && !avatarIds.has(reqAvatar)) continue
+      const key = parsed.text.replace(/\s+/g, '')
+      if (seenText.has(key)) continue
+      if (seenBranchIds.has(parsed.id)) parsed.id = `${parsed.id}_${seenBranchIds.size}`
+      seenText.add(key)
+      seenBranchIds.add(parsed.id)
+      branches.push(parsed)
+      if (branches.length >= 3) break
+    }
+    if (branches.length) threads.push({ sceneId, branches })
+    if (threads.length >= 24) break
+  }
+
+  if (!threads.length) return null
+  return { threads, note: s(raw['note']).slice(0, 200) }
 }
 

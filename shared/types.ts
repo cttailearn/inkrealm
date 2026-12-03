@@ -115,6 +115,56 @@ export interface Character {
   hue: number
 }
 
+/**
+ * 一项能力：玩家开局时从同一个主角的几项里挑一项。
+ *
+ * 能力只做三件事，而且都不碰正文：给开局加成、给某一类检定加值、
+ * 解锁别人看不到的选项。它永远不会改变你读到的原文。
+ */
+export interface Talent {
+  id: string
+  name: string
+  /** 一句话说清「你为什么能做到这件事」 */
+  blurb: string
+  /** 长一点的解释，给选择界面用 */
+  desc: string
+  /** 开局一次性的加成 */
+  grant?: StateDelta
+  /** 常驻检定加值：某一类掷骰永远 +value */
+  bonus?: { stat: string; value: number }
+  /** 解锁哪些分支（在 reset 里与 requires.talent 对齐） */
+  unlocks?: string[]
+}
+
+/**
+ * 一个可以扮演的人。
+ *
+ * characterId 指向人物表里真实存在的人——名字、关系、说话方式全都是原文里有的，
+ * 所以换主角不需要改一个字原文，只是换了一个视角去读同一本书。
+ */
+export interface Avatar {
+  id: string
+  characterId: string
+  /** 选择界面上的一句话：这个人开局站在哪里、身上压着什么 */
+  situation: string
+  /** 他为什么要往下走（作为开局目标写进 agenda） */
+  drive: string
+  /** 选他时额外给的初始属性（在人物卡换算之后再叠） */
+  stats?: Record<string, number>
+  /** 开局就有的东西 */
+  items?: string[]
+  /** 这个视角下，谁最容易先找上你（仅用于界面提示） */
+  focus?: string[]
+  /** 2-3 项能力，玩家挑一项 */
+  talents: Talent[]
+}
+
+/** 开局选择：扮演谁、带哪项能力。 */
+export interface AvatarPick {
+  avatarId: string
+  talentId: string
+}
+
 export interface GameLocation {
   id: string
   name: string
@@ -197,6 +247,21 @@ export interface BranchRequirement {
   flag?: string
   item?: string
   visited?: string
+  /**
+   * 只有扮演这个主角才走得到这条路。
+   *
+   * 与 talent 的区别很重要：主角专属选项在别人手里**根本不显示**——
+   * 你不是那个人，就不该看见那条路的影子。显示一排「只有另一个人走得通」
+   * 的灰选项，只会让玩家觉得自己玩错了人。
+   */
+  avatar?: string
+  /**
+   * 只有带着这项能力才可选。
+   *
+   * 这一条**会显示为灰选项并给出理由**：能力是玩家自己选的，
+   * 取舍必须看得见，否则玩家根本不知道自己错过了什么。
+   */
+  talent?: string
 }
 
 /**
@@ -282,6 +347,14 @@ export interface Beat {
   /** 说话人（dialogue 才有） */
   who?: string
   characterId?: string
+  /**
+   * 这一拍来自原文的第几段（0 基）。
+   *
+   * 一段原文里常常是「叙述 + 引号 + 叙述 + 引号」，拆成拍之后必须记住自己属于同一段，
+   * 否则渲染时每一拍都变成新起的一段，把作者原本的一整段切碎了——那不是「正文即原文」。
+   * added（补写）没有对应段落，不带这个字段。
+   */
+  para?: number
   /** origin = 原文原句；rewrite = 照原文改写（意思不变）；added = 补写 */
   source: 'origin' | 'rewrite' | 'added'
   /** rewrite 时的原文出处 */
@@ -327,6 +400,13 @@ export interface Blueprint {
   opening: { sceneId: string; situation: string; hook: string }
   victory: string
   defeat: string
+  /**
+   * 可以扮演的人。每一个人都指向人物表里的真实角色，各自带 2-3 项能力。
+   *
+   * 为空表示这本书还没有做「多主角」处理（老工程），此时退回老行为：
+   * 直接扮演人物表里 role === 'player' 的那一个，一项能力都不带。
+   */
+  avatars?: Avatar[]
   /** 编译期提出、还没被作者确认的删除项 */
   omissions?: Omission[]
   /**
@@ -384,6 +464,14 @@ export interface GameState {
   foreshadow: string[]
   visitedScenes: string[]
   endingId?: string
+  /**
+   * 这一局你在扮演谁、带着哪项能力。
+   *
+   * 存进状态而不是存在界面上：选项的可用性、检定的加值、分镜里谁是「你」，
+   * 全都要在服务端算——界面骗不了规则。
+   */
+  avatarId?: string
+  talentId?: string
 }
 
 export interface NpcLine {
@@ -401,6 +489,8 @@ export interface CheckOutcome {
   dc: number
   total: number
   success: boolean
+  /** 主角能力给的加值（没有就是 0，不写这个字段） */
+  bonus?: number
   note: string
 }
 
@@ -441,10 +531,12 @@ export type AgentKey =
   | 'worldsmith'
   | 'castforge'
   | 'cartographer'
+  | 'avatarmaker'
   | 'levelwright'
   | 'scriptor'
   | 'adapter'
   | 'branchsmith'
+  | 'threadweaver'
   | 'arbiter'
 
 export interface TurnRecord {
@@ -491,6 +583,10 @@ export interface SaveInfo {
   chapter?: string
   ended: boolean
   endingTitle?: string
+  /** 这一局扮演的是谁、带着哪项能力（老存档没有） */
+  avatarName?: string
+  avatarHue?: number
+  talentName?: string
 }
 
 /* ─────────────────────────── 设置 ─────────────────────────── */
@@ -701,6 +797,33 @@ export interface OpeningInfo {
   lines: NpcLine[]
   script: Beat[]
   choices: Choice[]
+  /** 这一局你扮演的人与带着的能力 */
+  actor: {
+    avatarId: string
+    characterId: string
+    name: string
+    hue: number
+    situation: string
+    drive: string
+    talentId: string
+    talentName: string
+    talentDesc: string
+    /** 这项能力在数值上给了什么（已经写进 state，这里只是让玩家看清楚） */
+    talentNote: string
+  }
+}
+
+/** 「选谁、带什么能力」的候选清单。 */
+export interface AvatarOption {
+  avatar: Avatar
+  /** 这个人的名字与色相（从人物表来） */
+  name: string
+  hue: number
+  title: string
+  /** 这个人的一句话介绍，用于选择界面 */
+  appearance: string
+  /** 每项能力在界面上的可读摘要 */
+  talents: (Talent & { summary: string })[]
 }
 
 /* ─────────────────────────── 常量 ─────────────────────────── */
@@ -711,11 +834,13 @@ export const STEP_LABELS: Record<string, string> = {
   tone: '基调判定',
   world: '世界构架',
   cast: '人物铸形',
+  avatar: '主角铸形',
   plot: '情节测绘',
   level: '关卡设计',
   passage: '原文装订',
   script: '分镜拆解',
   adapt: '原文校订',
+  threads: '人物支线',
   validate: '因果校验',
   assemble: '蓝图装订',
 }
@@ -726,10 +851,12 @@ export const AGENT_NAMES: Record<string, string> = {
   worldsmith: '世界观构架师',
   castforge: '人物铸形师',
   cartographer: '情节测绘师',
+  avatarmaker: '主角铸形师',
   levelwright: '关卡设计师',
   scriptor: '分镜师',
   adapter: '原文校订者',
   branchsmith: '分支设计师',
+  threadweaver: '人物支线编织师',
   arbiter: '因果校验官',
 }
 
@@ -820,4 +947,43 @@ export const ENDING_LABELS: Record<Ending['kind'], string> = {
   bad: '败亡',
   secret: '隐秘',
   neutral: '平局',
+}
+
+/* ─────────────────────── 主角与能力：可读摘要 ─────────────────────── */
+
+/**
+ * 把一项能力的规则翻译成一句人话，给选择界面用。
+ *
+ * 「元气 +2、危机 -1、识见检定 +2、解锁一条隐秘」这种机器话，
+ * 玩家在选之前根本不知道自己选了会怎样——这里负责把它说出来。
+ */
+export function talentSummary(
+  t: Talent,
+  stats: StatDef[] = DEFAULT_STATS,
+  clocks: ClockDef[] = DEFAULT_CLOCKS,
+  items: Item[] = [],
+): string {
+  const label = (key: string) => stats.find((s) => s.key === key)?.label ?? clockLabel(key, clocks)
+  const parts: string[] = []
+  const g = t.grant
+  if (g) {
+    for (const [key, value] of Object.entries(g.stats ?? {})) {
+      if (typeof value === 'number' && value !== 0) parts.push(`${label(key)} ${value > 0 ? '+' : ''}${value}`)
+    }
+    for (const [key, value] of Object.entries(g.clocks ?? {})) {
+      if (typeof value === 'number' && value !== 0) parts.push(`${clockLabel(key, clocks)} ${value > 0 ? '+' : ''}${value}`)
+    }
+    for (const entry of g.inventoryAdd ?? []) {
+      const name = items.find((it) => it.id === entry.itemId)?.name ?? entry.itemId
+      parts.push(`带着「${name}」`)
+    }
+    for (const flag of Object.keys(g.flags ?? {})) parts.push(`记下「${flag}」`)
+  }
+  if (t.bonus && t.bonus.value) parts.push(`${label(t.bonus.stat)}检定 +${t.bonus.value}`)
+  if (t.unlocks?.length) parts.push(`解锁 ${t.unlocks.length} 条别人看不见的路`)
+  return parts.length ? parts.join(' · ') : t.blurb
+}
+
+function clockLabel(key: string, clocks: ClockDef[]): string {
+  return clocks.find((c) => c.key === key)?.label ?? DEFAULT_CLOCKS.find((c) => c.key === key)?.label ?? key
 }

@@ -20,11 +20,12 @@ import type {
   Settings,
   TurnResponse,
 } from '../../../shared/types.ts'
+import { talentSummary } from '../../../shared/types.ts'
 import { runCompile, extendCompile } from '../pipeline/compile.ts'
 import { classifyFailure } from '../pipeline/failure.ts'
 import { splitNovel } from '../pipeline/chapters.ts'
 import { PlayError, playTurn } from '../game/play.ts'
-import { branchChoices, initState } from '../game/engine.ts'
+import { avatarOptions, branchChoices, initState } from '../game/engine.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { EditError, addBranch, patchScene, removeBranch, repairBranchIds, suggestBranches, updateBranch } from '../edit/ops.ts'
 import { resolveOmission, scriptOf } from '../pipeline/beats.ts'
@@ -417,6 +418,7 @@ api.get('/projects/:id/saves', (c) => {
   const meta = readMeta(id)
   if (!meta) return c.json({ error: '工程不存在' }, 404)
   const blueprint = readBlueprint(id)
+  const bible = readBible(id)
   const saves: SaveInfo[] = []
   for (const sid of listSessionIds(id)) {
     const s = readSession(id, sid)
@@ -427,9 +429,15 @@ api.get('/projects/:id/saves', (c) => {
       ? `第 ${ref.chapter}${ref.chapterTo && ref.chapterTo > ref.chapter ? `–${ref.chapterTo}` : ''} 章${ref.title ? ` · ${ref.title}` : ''}`
       : undefined
     const ending = s.state.endingId ? blueprint?.endings.find((e) => e.id === s.state.endingId) : undefined
+    const avatar = s.state.avatarId ? (blueprint?.avatars ?? []).find((a) => a.id === s.state.avatarId) : undefined
+    const person = avatar ? bible?.characters.find((ch) => ch.id === avatar.characterId) : undefined
+    const talent = avatar?.talents.find((t) => t.id === s.state.talentId)
+    /* 老存档没存标题，用「谁 · 哪一手」补一个给人看的名字，
+       免得列表里全是空的。 */
+    const label = [person?.name, talent?.name].filter(Boolean).join(' · ')
     saves.push({
       id: s.id,
-      ...(s.title ? { title: s.title } : {}),
+      ...(s.title ? { title: s.title } : label ? { title: label } : {}),
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       turns: s.turns.length,
@@ -438,6 +446,8 @@ api.get('/projects/:id/saves', (c) => {
       ...(chapter ? { chapter } : {}),
       ended: Boolean(s.state.endingId),
       ...(ending ? { endingTitle: ending.title } : {}),
+      ...(person ? { avatarName: person.name, avatarHue: person.hue } : {}),
+      ...(talent ? { talentName: talent.name } : {}),
     })
   }
   saves.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -474,6 +484,21 @@ api.delete('/projects/:id/saves/:sid', (c) => {
   return c.json({ ok: true, left: left.length })
 })
 
+/**
+ * 可扮演的名单。
+ *
+ * 一本书编译完之后，玩家先在这里挑「我要当谁、带哪一项能力」，
+ * 挑完才建档。名单为空表示这本书没有铸出主角（老工程），
+ * 前端要退回「直接开始」的老流程。
+ */
+api.get('/projects/:id/avatars', (c) => {
+  const id = c.req.param('id')
+  const bible = readBible(id)
+  const blueprint = readBlueprint(id)
+  if (!bible || !blueprint) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  return c.json({ avatars: avatarOptions(bible, blueprint) })
+})
+
 api.post('/projects/:id/sessions', async (c) => {
   const id = c.req.param('id')
   const meta = readMeta(id)
@@ -482,14 +507,33 @@ api.post('/projects/:id/sessions', async (c) => {
   if (!meta || !bible || !blueprint) return c.json({ error: '工程尚未编译完成' }, 400)
   if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
 
-  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown }
+  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown; avatarId?: unknown; talentId?: unknown }
   const wanted = typeof body.title === 'string' ? body.title.trim().replace(/\s+/g, ' ').slice(0, 40) : ''
+
+  /* 主角与能力必须真的存在——否则玩家可以伪造一个没有能力的身份开局 */
+  const avatars = blueprint.avatars ?? []
+  const avatarId = typeof body.avatarId === 'string' ? body.avatarId.trim() : ''
+  const talentId = typeof body.talentId === 'string' ? body.talentId.trim() : ''
+  const avatar = avatarId ? avatars.find((a) => a.id === avatarId) : undefined
+  if (avatarId && !avatar) return c.json({ error: '没有这个人可以扮演' }, 400)
+  if (avatar && !talentId) return c.json({ error: '请先选一项能力' }, 400)
+  if (avatar && talentId && !avatar.talents.some((t) => t.id === talentId)) {
+    return c.json({ error: '这个人没有这项能力' }, 400)
+  }
 
   const session: SessionData = {
     id: newId('save'),
     projectId: id,
-    ...(wanted ? { title: wanted } : {}),
-    state: initState(bible, blueprint),
+    /* 没给标题时用「谁 · 哪一手」当名字：存档列表里一列都是「第 1 章」的话，
+       玩家根本认不出哪一局是自己当顾云桡的那一局。 */
+    ...(() => {
+      const talent = avatar?.talents.find((t) => t.id === talentId)
+      const who = avatar ? bible.characters.find((ch) => ch.id === avatar.characterId)?.name : ''
+      const fallback = [who, talent?.name].filter(Boolean).join(' · ')
+      const title = wanted || fallback
+      return title ? { title } : {}
+    })(),
+    state: initState(bible, blueprint, avatar ? { avatarId: avatar.id, talentId } : undefined),
     turns: [],
     createdAt: nowIso(),
     updatedAt: nowIso(),
@@ -500,6 +544,8 @@ api.post('/projects/:id/sessions', async (c) => {
   const opening = blueprint.scenes.find((s) => s.id === session.state.sceneId)
   // 开场选项直接来自第一场设计好的分支，玩家不用先想「我该打什么字」
   const starters = branchChoices(blueprint, session.state)
+  const person = avatar ? bible.characters.find((ch) => ch.id === avatar.characterId) : undefined
+  const talent = avatar?.talents.find((t) => t.id === talentId)
   return c.json({
     session,
     opening: {
@@ -513,6 +559,33 @@ api.post('/projects/:id/sessions', async (c) => {
       lines: opening?.lines ?? [],
       script: opening ? scriptOf(blueprint, opening.id, bible.characters) : [],
       choices: starters,
+      actor: avatar
+        ? {
+            avatarId: avatar.id,
+            characterId: avatar.characterId,
+            name: person?.name ?? avatar.characterId,
+            hue: person?.hue ?? 30,
+            situation: avatar.situation,
+            drive: avatar.drive,
+            talentId: talent?.id ?? '',
+            talentName: talent?.name ?? '',
+            talentDesc: talent?.desc ?? '',
+            talentNote: talent
+              ? talentSummary(talent, blueprint.systems.stats, blueprint.systems.clocks, bible.items)
+              : '',
+          }
+        : {
+            avatarId: '',
+            characterId: bible.characters.find((ch) => ch.role === 'player')?.id ?? '',
+            name: bible.characters.find((ch) => ch.role === 'player')?.name ?? '',
+            hue: bible.characters.find((ch) => ch.role === 'player')?.hue ?? 30,
+            situation: '',
+            drive: '',
+            talentId: '',
+            talentName: '',
+            talentDesc: '',
+            talentNote: '',
+          },
     },
   })
 })

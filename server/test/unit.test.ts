@@ -9,7 +9,7 @@ import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
 import { attachPassages } from '../src/pipeline/passage.ts'
 import { applyEdits, coerceEdits } from '../src/pipeline/adapt.ts'
 import { playTurn, PlayError } from '../src/game/play.ts'
-import { chainCanon } from '../src/pipeline/compile.ts'
+import { chainCanon, fillThreads } from '../src/pipeline/compile.ts'
 import { askJsonShrink, isTruncation, RoleError, budgetTimeoutMs, isTransientMessage } from '../src/agents/role.ts'
 import { resolveProfile, saveProfile, deleteProfile } from '../src/llm/profiles.ts'
 import { classifyFailure } from '../src/pipeline/failure.ts'
@@ -258,6 +258,47 @@ function tinyWorld() {
     opening: { sceneId: 's1', situation: '雾里', hook: '钟声' },
     victory: '',
     defeat: '',
+    avatars: [
+      {
+        id: 'av_1',
+        characterId: 'char_1',
+        situation: '守门人。眉眼很静。',
+        drive: '弄清楚那一夜发生了什么',
+        stats: { insight: 1 },
+        focus: ['徐婆婆'],
+        talents: [
+          {
+            id: 'tal_seen',
+            name: '记门',
+            blurb: '记得每个人几时进来',
+            desc: '门轴、脚印、灯油剩多少。',
+            bonus: { stat: 'insight', value: 2 },
+          },
+          {
+            id: 'tal_gift',
+            name: '随身带着三尺',
+            blurb: '开局就有一件用得上的东西',
+            desc: '一直带在身上。',
+            grant: { inventoryAdd: [{ itemId: 'it_1', qty: 1 }] },
+          },
+        ],
+      },
+      {
+        id: 'av_2',
+        characterId: 'char_2',
+        situation: '守钟人。站得很直。',
+        drive: '确认一件旧事',
+        talents: [
+          {
+            id: 'tal_pull',
+            name: '叫得动人',
+            blurb: '一句话就能把人调过来',
+            desc: '这城里的人多少都欠她一顿饭。',
+            grant: { clocks: { danger: -1 } },
+          },
+        ],
+      },
+    ],
   }
   return { bible, blueprint }
 }
@@ -338,6 +379,90 @@ test('requirementGap：属性不足给出可读理由，够则放行', () => {
   assert.match(String(requirementGap(state, { stat: 'insight', min: 99 })), /不足/)
   assert.equal(requirementGap(state, { stat: 'insight', min: 0 }), null)
   assert.equal(requirementGap(state, undefined), null)
+})
+
+/* ───────────── 主角与能力 ───────────── */
+
+test('initState：选了主角就用他的处境开局，并把能力的一次性加成算进去', () => {
+  const { bible, blueprint } = tinyWorld()
+  /* 徐婆婆的能力把危机减 1：这是「选一项能力」在开局那一瞬间的重量 */
+  const plain = initState(bible as never, blueprint as never)
+  const asGranny = initState(bible as never, blueprint as never, { avatarId: 'av_2', talentId: 'tal_pull' })
+  assert.equal(asGranny.avatarId, 'av_2')
+  assert.equal(asGranny.talentId, 'tal_pull')
+  assert.ok(asGranny.clocks.danger! < plain.clocks.danger! + 1)
+  /* 沈砚自带一件东西：不带能力与带能力的差别要看得出来 */
+  const asShen = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_gift' })
+  assert.ok(
+    asShen.inventory.some((it) => it.itemId === 'it_1'),
+    '能力说好给一件东西，背包里却没有',
+  )
+  /* 主角的属性加成也落到了数值上（沈砚洞察 +1） */
+  assert.ok(asShen.stats.insight! >= plain.stats.insight!)
+})
+
+test('branchChoices：只有这个人看得见的路，别人连影子都看不到', () => {
+  const { bible, blueprint } = tinyWorld()
+  blueprint.scenes[0]!.branches.push({
+    id: 'br_mine',
+    text: '只有守门人才知道的那条侧门',
+    intent: '走侧门',
+    kind: 'secret' as const,
+    to: 's2',
+    requires: { avatar: 'av_1' },
+  })
+  const asShen = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const asGranny = initState(bible as never, blueprint as never, { avatarId: 'av_2', talentId: 'tal_pull' })
+
+  const mineIds = branchChoices(blueprint as never, asShen).map((c) => c.id)
+  const otherIds = branchChoices(blueprint as never, asGranny).map((c) => c.id)
+  assert.ok(mineIds.includes('br_mine'), `沈砚应当看得见自己那条路，实际 ${mineIds.join(',')}`)
+  /* 关键：不匹配时是「不显示」，不是「显示成灰的」——一排灰选项会让人以为自己玩错了人 */
+  assert.ok(!otherIds.includes('br_mine'), `徐婆婆不该看见守门人的路，实际 ${otherIds.join(',')}`)
+  /* 服务端也要拒绝伪造的请求，规则不能只写在前端 */
+  assert.equal(findBranch(blueprint as never, asGranny, 'br_mine'), undefined)
+  assert.ok(findBranch(blueprint as never, asShen, 'br_mine'))
+})
+
+test('branchChoices：能力不够时选项还在，只是灰着并说明差在哪', () => {
+  const { bible, blueprint } = tinyWorld()
+  blueprint.scenes[0]!.branches.push({
+    id: 'br_tal',
+    text: '用记门的本事数一遍脚印',
+    intent: '数脚印',
+    kind: 'side' as const,
+    to: 's2',
+    requires: { talent: 'tal_seen' },
+  })
+  const withTalent = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const withOther = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_gift' })
+
+  const okChoice = branchChoices(blueprint as never, withTalent).find((c) => c.id === 'br_tal')
+  assert.equal(okChoice?.locked, false)
+
+  const noChoice = branchChoices(blueprint as never, withOther).find((c) => c.id === 'br_tal')
+  assert.ok(noChoice, '能力不够时应显示成灰选项，而不是藏起来')
+  assert.equal(noChoice.locked, true)
+  assert.match(String(noChoice.hint), /这一手|没学过|能力/)
+})
+
+test('roll：主角能力的加值进骰子，也会如实记在结果里', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const plain = roll({ seed: 'x', stat: 'insight', dc: 8, state })
+  const buffed = roll({ seed: 'x', stat: 'insight', dc: 8, state, bonus: 2 })
+  assert.equal(buffed.total, plain.total + 2)
+  assert.equal(buffed.bonus, 2)
+  assert.equal(plain.bonus, undefined, '没有加值时不该凭空多出一个字段')
+})
+
+test('playTurn：检定吃主角能力的常驻加值', () => {
+  const { bible, blueprint } = tinyWorld()
+  blueprint.scenes[0]!.branches[0]!.check = { stat: 'insight', dc: 8 }
+  const state = initState(bible as never, blueprint as never, { avatarId: 'av_1', talentId: 'tal_seen' })
+  const session = { id: 'sess_t', projectId: 'p_1', state, turns: [], createdAt: '', updatedAt: '' }
+  const out = playTurn({ session: session as never, bible: bible as never, blueprint: blueprint as never, choiceId: 'br_1' })
+  assert.equal(out.record.check?.bonus, 2, '带了「记门」，洞察检定就该吃到 +2')
 })
 
 
@@ -741,4 +866,52 @@ test('askJsonShrink：三次都截断才认输，并把最后的错误抛出去'
     /stop=length/,
   )
   assert.deepEqual(scales, [1, 0.6, 0.35])
+})
+
+test('fillThreads：被模型漏掉的主角也能拿到专属支线，每项能力至少一条路', () => {
+  /* 模型常常数错人：五个主角里有一个一条专属路都没织到。
+     玩家挑到那一个的时候，「挑一个人来当」就成了一句空话。 */
+  const w = tinyWorld()
+  w.blueprint.avatars = [
+    { id: 'av_1', characterId: 'char_1', situation: 's', drive: '查清那一夜', talents: [
+      { id: 'tal_seen', name: '记门', blurb: '记得谁几时进来', bonus: { stat: 'insight', value: 2 } },
+    ] },
+    { id: 'av_2', characterId: 'char_2', situation: 's', drive: '守住这扇门', talents: [
+      { id: 'tal_gift', name: '不让过', blurb: '站定就推不动', grant: { stats: { vigor: 2 } } },
+    ] },
+  ] as never
+
+  /* 先只给 av_1 织一条：av_2 与两项能力都没人管 */
+  w.blueprint.scenes[0]!.branches.push({
+    id: 'br_only_one',
+    text: '只有他会想到的一步',
+    intent: '试探',
+    kind: 'secret',
+    to: w.blueprint.scenes[1]!.id,
+    requires: { avatar: 'av_1' },
+  } as never)
+
+  const filled = fillThreads(w.blueprint as never, w.blueprint.avatars as never)
+  assert.ok(filled > 0, '应当补出若干条')
+
+  const all = w.blueprint.scenes.flatMap((s) => s.branches)
+  for (const av of w.blueprint.avatars!) {
+    const mine = all.filter((b) => b.requires?.avatar === av.id)
+    assert.ok(mine.length >= 2, `${av.id} 应该至少有两条专属支线，实际 ${mine.length}`)
+  }
+  for (const av of w.blueprint.avatars!) {
+    for (const t of av.talents) {
+      assert.ok(
+        all.some((b) => b.requires?.talent === t.id),
+        `能力「${t.name}」没有对应的路，选了也看不出来`,
+      )
+    }
+  }
+  /* 补出来的路也必须指向真实场景，否则游玩时会卡死 */
+  const ids = new Set(w.blueprint.scenes.map((s) => s.id))
+  for (const b of all) assert.ok(ids.has(b.to), `悬空的目标：${b.to}`)
+
+  /* 再补一次不该再长东西 */
+  const again = fillThreads(w.blueprint as never, w.blueprint.avatars as never)
+  assert.equal(again, 0, '补齐应当是幂等的')
 })

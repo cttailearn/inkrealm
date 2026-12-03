@@ -2104,3 +2104,137 @@ body { transition: background-color 0.22s ease, color 0.22s ease; }
   background: rgba(121, 168, 154, 0.1);
 }
 .chip.toggle:disabled { cursor: not-allowed; opacity: 0.5; }
+
+/* ������������������������������������������������ ѡ�ˣ����µ�ǰ�Ⱦ���������˭�� ������������������������������������������������ */
+.picker {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.85fr) 1.15fr;
+  gap: 20px;
+  margin-top: 4px;
+}
+.picker-people { display: flex; flex-direction: column; gap: 8px; }
+.person-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s, background 0.18s;
+}
+.person-row:hover { border-color: rgba(211, 168, 106, 0.4); background: rgba(211, 168, 106, 0.05); }
+.person-row.on {
+  border-color: var(--gold);
+  background: rgba(211, 168, 106, 0.11);
+  box-shadow: inset 0 0 0 1px rgba(211, 168, 106, 0.25);
+}
+.person-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.person-name { display: flex; align-items: baseline; gap: 7px; color: var(--ink); font-size: 14.5px; }
+.person-name em { font-style: normal; font-size: 11.5px; color: var(--ink-dim); }
+.person-drive {
+  font-size: 12.2px; color: var(--ink-dim); line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.person-row.on .person-drive { color: var(--ink); opacity: 0.86; }
+
+.picker-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.picker-situation {
+  margin: 0; padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border-left: 2px solid var(--jade);
+  border-radius: 0 8px 8px 0;
+  color: var(--ink); font-family: var(--serif); font-size: 14.4px; line-height: 1.85;
+}
+.picker-label {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  font-size: 12.6px; letter-spacing: 0.06em; color: var(--gold);
+}
+.talent-list { display: flex; flex-direction: column; gap: 8px; }
+.talent-row {
+  display: grid; gap: 3px;
+  padding: 10px 13px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  text-align: left; cursor: pointer;
+  transition: border-color 0.18s, background 0.18s;
+}
+.talent-row:hover { border-color: rgba(121, 168, 154, 0.45); }
+.talent-row.on {
+  border-color: var(--jade);
+  background: rgba(121, 168, 154, 0.11);
+  box-shadow: inset 0 0 0 1px rgba(121, 168, 154, 0.28);
+}
+.talent-name { font-size: 14px; color: var(--ink); letter-spacing: 0.04em; }
+.talent-row.on .talent-name { color: var(--jade); }
+.talent-blurb { font-size: 12.4px; color: var(--ink-dim); line-height: 1.55; }
+.talent-sum { font-size: 11.8px; color: rgba(211, 168, 106, 0.85); font-variant-numeric: tabular-nums; }
+
+/* ��������һ���������һ�� */
+.talent-badge {
+  display: flex; flex-direction: column; gap: 2px;
+  margin: 10px 0 12px;
+  padding: 8px 11px;
+  border: 1px solid rgba(121, 168, 154, 0.34);
+  border-radius: 8px;
+  background: rgba(121, 168, 154, 0.08);
+}
+.talent-badge-name { font-size: 13.4px; color: var(--jade); letter-spacing: 0.05em; }
+.talent-badge-blurb { font-size: 11.8px; color: var(--ink-dim); line-height: 1.5; }
+
+/* �㱾�˵�̨�ʣ���һ����������߲�֪�������Լ�˵�Ļ� */
+.say-line.mine .say-name { color: var(--gold); }
+.say-line.mine { border-left: 2px solid rgba(211, 168, 106, 0.4); padding-left: 9px; margin-left: -11px; }
+
+@media (max-width: 760px) {
+  .picker { grid-template-columns: 1fr; }
+}
+
+/* ──────────────────────── 正文：原文原样打印，只在引号上做标记 ──────────────────────── */
+.narration.para {
+  margin: 0 0 15px;
+  font-family: var(--serif);
+  font-size: 16.5px;
+  line-height: 2.02;
+  color: var(--ink);
+  text-indent: 2em;
+  letter-spacing: 0.012em;
+}
+.narration.para:last-child { margin-bottom: 0; }
+
+/* 引号里的话：只加一层很轻的底色，不改字、不改标点 */
+.said {
+  background: linear-gradient(transparent 62%, hsl(var(--hue, 24) 45% 60% / 0.14) 0);
+  border-radius: 2px;
+}
+.said.mine {
+  background: linear-gradient(transparent 62%, rgba(211, 168, 106, 0.26) 0);
+}
+/* 「你」只做一个小角标，绝不插进正文里替换原文的名字 */
+.said-you {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(211, 168, 106, 0.9);
+  color: #201810;
+  font-family: var(--sans);
+  font-size: 10.5px;
+  font-style: normal;
+  line-height: 1.5;
+  vertical-align: 1px;
+  letter-spacing: 0.04em;
+}
+
+.narration.beat-added {
+  margin: 0 0 15px;
+  padding: 8px 12px;
+  border-left: 2px solid rgba(211, 168, 106, 0.45);
+  border-radius: 0 6px 6px 0;
+  background: rgba(211, 168, 106, 0.06);
+  font-size: 15.6px;
+  line-height: 1.9;
+  text-indent: 0;
+  color: var(--ink);
+}

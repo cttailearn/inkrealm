@@ -1,8 +1,9 @@
 /**
  * 编译流水线：小说 → 世界圣经 + 可玩蓝图
  *
- * 十二步：前六步产出世界与地图，第七步把原文段落装进场景，第八步按需改编，
- * 第九步拆分镜，第十步交叉校验，最后一步纯代码装订。
+ * 十一步：前五步产出世界、人物与可扮演的主角，第六步画地图，第七步排关卡，
+ * 第八步把原文段落装进场景，第九步按需改编，第十步拆分镜与专属支线，
+ * 最后交叉校验、纯代码装订。
  *
  * 长篇可以只先编一段：`CompileOptions.chapters` 给出本次编到第几章，
  * 剩下的以后用 `extendCompile` 接着编——续编只追加新的场景与原文，
@@ -11,11 +12,14 @@
 
 import type {
   AgentKey,
+  Avatar,
   Blueprint,
+  Branch,
   Character,
   CompileEvent,
   GameLocation,
   ProjectMeta,
+  Scene,
   Settings,
   WorldBible,
   WorldCore,
@@ -23,6 +27,7 @@ import type {
 } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
 import { STEP_LABELS } from '../../../shared/types.ts'
+import { DEFAULT_CLOCKS, DEFAULT_STATS } from '../../../shared/types.ts'
 import { makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson, askJsonShrink, pMap } from '../agents/role.ts'
@@ -34,14 +39,17 @@ import { addOmissions, attachScripts } from './beats.ts'
 import { makeRunner, type Runner, type StepDef } from './runner.ts'
 import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
 import {
+  coerceAvatars,
   coerceCast,
   coerceIssues,
   coerceLevel,
   coerceMap,
   coerceMeta,
+  coerceThreads,
   coerceWorld,
   type Issue,
   type MetaOut,
+  type ThreadResult,
   type WorldOut,
 } from './coerce.ts'
 import {
@@ -61,11 +69,13 @@ export const STEPS: StepDef[] = [
   { id: 'tone', agent: 'compiler', desc: '判定类型、基调与主题' },
   { id: 'world', agent: 'worldsmith', desc: '规则、势力、冲突、器物' },
   { id: 'cast', agent: 'castforge', desc: '角色、秘密、关系、弧光' },
+  { id: 'avatar', agent: 'avatarmaker', desc: '挑出可以扮演的人，各铸几项能力' },
   { id: 'plot', agent: 'cartographer', desc: '可通行地图与危险度' },
   { id: 'level', agent: 'levelwright', desc: '三幕、场景、选项、结局' },
   { id: 'passage', agent: 'levelwright', desc: '把原文段落原样装进每一场' },
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把原文拆成旁白与台词' },
+  { id: 'threads', agent: 'threadweaver', desc: '给每个主角织出专属的路' },
   { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
@@ -77,6 +87,7 @@ export const EXTEND_STEPS: StepDef[] = [
   { id: 'passage', agent: 'levelwright', desc: '把新章节的原文装进新场景' },
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把新原文拆成旁白与台词' },
+  { id: 'threads', agent: 'threadweaver', desc: '给新章节织专属支线' },
   { id: 'validate', agent: 'arbiter', desc: '检查新旧接缝' },
   { id: 'assemble', agent: 'compiler', desc: '接上前文并落盘' },
 ]
@@ -263,6 +274,92 @@ export function levelTuning(settings: Settings): { chaptersPerBatch: number; sce
     scenesPerBatch: clamp(settings.scenesPerBatch, 2, 12, 6),
     concurrency: clamp(settings.levelConcurrency, 1, 4, 2),
   }
+}
+
+/**
+ * 补齐被漏掉的专属支线。
+ *
+ * 模型不偏心，但它会数错人：五个主角里有一个一条专属路都没有，
+ * 玩家挑到这个人的时候，前面那道「挑一个人来当」的选择就白问了。
+ * 这里按数据本身补——**每个主角至少两条**（一场一次，另一场再来一次），
+ * 并且**每项能力至少有一条路**（能力是玩家亲手选的，选了就必须看得出来）。
+ *
+ * 补出来的路同样只用真实场景做目标，文案用这个人的 drive 与能力名生成，
+ * 不引入任何原文里没有的人与物。
+ */
+export function fillThreads(blueprint: Blueprint, avatars: Avatar[]): number {
+  if (!avatars.length || !blueprint.scenes.length) return 0
+  const sceneIds = new Set(blueprint.scenes.map((s) => s.id))
+  const allText = new Set(
+    blueprint.scenes.flatMap((s) => s.branches.map((b) => b.text.replace(/\s+/g, ''))),
+  )
+  const perAvatar = new Map<string, number>()
+  const perTalent = new Map<string, number>()
+  for (const sc of blueprint.scenes) {
+    for (const b of sc.branches) {
+      if (b.requires?.avatar) perAvatar.set(b.requires.avatar, (perAvatar.get(b.requires.avatar) ?? 0) + 1)
+      if (b.requires?.talent) perTalent.set(b.requires.talent, (perTalent.get(b.requires.talent) ?? 0) + 1)
+    }
+  }
+
+  /** 从哪一场织出去：优先有下一场的，避免所有补的路都堆在最后一场 */
+  const slots = blueprint.scenes
+    .map((s, i) => ({ scene: s, next: blueprint.scenes[i + 1]?.id ?? blueprint.scenes[0]?.id ?? s.id }))
+    .filter((x) => sceneIds.has(x.next))
+
+  let filled = 0
+  let slot = 0
+  const nextSlot = () => slots[slot++ % slots.length]!
+
+  for (const av of avatars) {
+    /* 这个人一条都没有、或者只有一条：补到两条 */
+    const have = perAvatar.get(av.id) ?? 0
+    const need = have >= 2 ? 0 : 2 - have
+    for (let k = 0; k < need; k++) {
+      const s = nextSlot()
+      /* 文案要贴着这个人的 drive 写：不同主角补出来的路不该长得一样 */
+      const text = k === 0 ? `按自己的章法先动一步：${av.drive.slice(0, 12)}` : '照老规矩来一回，看会走到哪'
+      const key = text.replace(/\s+/g, '')
+      if (allText.has(key)) continue
+      allText.add(key)
+      const branch: Branch = {
+        id: `br_fill_${av.id}_${k + 1}`,
+        text,
+        intent: av.drive.slice(0, 20),
+        kind: 'secret',
+        to: s.next,
+        requires: { avatar: av.id },
+        hint: '这条路只有这个身份的人会想到',
+        effects: { flags: { [`thread_${av.id}_${k + 1}`]: true } },
+      }
+      s.scene.branches.push(branch)
+      filled += 1
+    }
+
+    /* 每项能力至少一条路：能力不落地，等于没选 */
+    for (const t of av.talents) {
+      if ((perTalent.get(t.id) ?? 0) > 0) continue
+      const s = nextSlot()
+      const text = `用「${t.name}」试一试`
+      const key = text.replace(/\s+/g, '')
+      if (allText.has(key)) continue
+      allText.add(key)
+      s.scene.branches.push({
+        id: `br_fill_${av.id}_${t.id}`,
+        text,
+        intent: t.blurb.slice(0, 20),
+        kind: 'secret',
+        to: s.next,
+        requires: { talent: t.id },
+        hint: `你得先有「${t.name}」`,
+        ...(t.bonus ? { check: { stat: t.bonus.stat, dc: 9 + Math.min(3, Math.max(0, t.bonus.value)) } } : {}),
+        effects: { flags: { [`used_${t.id}`]: true } },
+      })
+      perTalent.set(t.id, 1)
+      filled += 1
+    }
+  }
+  return filled
 }
 
 /** 把整本书切成「这一次要编的那几章」。 */
@@ -607,7 +704,63 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return res.value
   })
 
-  /* ── 5. 地图 ── */
+  /* ── 5. 主角 ──
+     为什么放在地图之前：主角只依赖人物表，不依赖关卡。
+     关卡之后再跑也能拿到场景 id，但那会逼着我们把「谁值得扮演」
+     和「这一场有什么选项」混在一次调用里，两边都做不深。 */
+  const avatars: Avatar[] = await step('avatar', 'avatarmaker', async () => {
+    if (cp.avatars?.length) {
+      log('avatarmaker', 'info', `复用上次铸好的主角：${cp.avatars.map((a) => a.id).join('、')}`)
+      artifact('avatar', cp.avatars.map((a) => `${a.id} → ${a.characterId}：${a.situation}`).join('\n'))
+      return cp.avatars
+    }
+    const res = await askJsonShrink<Avatar[]>({
+      backend,
+      agent: 'avatarmaker',
+      system: agentSystem('avatarmaker'),
+      build: (scale) => JSON.stringify({
+        task: 'avatar',
+        ...base,
+        genre: metaOut.genre,
+        tone: metaOut.tone,
+        world: { name: worldOut.world.name, era: worldOut.world.era },
+        characters,
+        items: worldOut.items,
+        stats: DEFAULT_STATS,
+        clocks: DEFAULT_CLOCKS,
+        ...(scale < 1
+          ? { brevity: '输出预算紧张：只铸 2 个主角（选最值得扮演的两人），每人 2 项能力，每个字段都短。' }
+          : {}),
+      }),
+      coerce: (v) =>
+        coerceAvatars(v, {
+          characters,
+          items: worldOut.items,
+          statKeys: DEFAULT_STATS.map((s) => s.key),
+          clockKeys: DEFAULT_CLOCKS.map((c) => c.key),
+        }),
+      ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('avatarmaker', 'warn', `输出被截断（${why.slice(0, 60)}），先铸 2 个主角`),
+    })
+    spend(res.trace)
+    const byId = new Map(characters.map((c) => [c.id, c]))
+    log('avatarmaker', 'info', `铸出 ${res.value.length} 个可扮演的人，共 ${res.value.reduce((n, a) => n + a.talents.length, 0)} 项能力`)
+    for (const a of res.value) {
+      const who = byId.get(a.characterId)
+      log('avatarmaker', 'info', `　${who?.name ?? a.characterId}：${a.situation}（${a.talents.map((t) => t.name).join(' / ')}）`)
+    }
+    artifact(
+      'avatar',
+      res.value
+        .map((a) => `${byId.get(a.characterId)?.name ?? a.characterId}\n　处境：${a.situation}\n　非要走不可：${a.drive}\n　能力：${a.talents.map((t) => `${t.name}——${t.blurb}`).join('；')}`)
+        .join('\n\n'),
+    )
+    cp.avatars = res.value
+    saveCp()
+    return res.value
+  })
+
+  /* ── 6. 地图 ── */
   const locations: GameLocation[] = await step('plot', 'cartographer', async () => {
     if (cp.plot?.length) {
       log('cartographer', 'info', `复用上次画好的地图：${cp.plot.length} 个地点`)
@@ -683,6 +836,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     opening: level.opening,
     victory: level.victory,
     defeat: level.defeat,
+    avatars,
   }
   await step('passage', 'levelwright', async () => {
     const stats = attachPassages(blueprint, chapters, characters)
@@ -720,6 +874,96 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     await enrichWithScriptor({ blueprint, characters, backend, runner, signal })
     artifact('script', scriptPreview(blueprint))
     return stats
+  })
+
+  /* ── 7d. 人物支线：给每个主角织出只有他才走得到的那几步 ──
+     必须放在关卡之后（要知道有哪些场、哪些分支已经存在），
+     放在分镜之后也行——它只改 branches，不碰 passage 与 script。 */
+  await step('threads', 'threadweaver', async () => {
+    if (!avatars.length) {
+      log('threadweaver', 'info', '这本书没有铸出可扮演的主角，跳过专属支线')
+      return { woven: 0, scenes: 0, note: '跳过' }
+    }
+    const existingText = new Set(
+      blueprint.scenes.flatMap((s) => s.branches.map((b) => b.text.replace(/\s+/g, ''))),
+    )
+    const res = await askJsonShrink<ThreadResult | null>({
+      backend,
+      agent: 'threadweaver',
+      system: agentSystem('threadweaver'),
+      build: (scale) => JSON.stringify({
+        task: 'threads',
+        ...base,
+        genre: metaOut.genre,
+        tone: metaOut.tone,
+        avatars: avatars.map((a) => ({
+          id: a.id,
+          characterId: a.characterId,
+          name: characters.find((c) => c.id === a.characterId)?.name ?? '',
+          drive: a.drive,
+          talents: a.talents.map((t) => ({ id: t.id, name: t.name, blurb: t.blurb })),
+        })),
+        characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role, title: c.title })),
+        scenes: blueprint.scenes.map((s) => ({
+          id: s.id,
+          title: s.title,
+          objective: s.objective,
+          participants: s.participants,
+          branches: s.branches.map((b) => ({ id: b.id, text: b.text, kind: b.kind, to: b.to })),
+        })),
+        stats: blueprint.systems.stats,
+        clocks: blueprint.systems.clocks,
+        ...(scale < 1
+          ? { brevity: '输出预算紧张：只挑 3 场、每个主角各 1 条，每条一句话。' }
+          : {}),
+      }),
+      coerce: (v) =>
+        coerceThreads(v, {
+          characters,
+          items: worldOut.items,
+          statKeys: blueprint.systems.stats.map((s) => s.key),
+          clockKeys: blueprint.systems.clocks.map((c) => c.key),
+          sceneIds: blueprint.scenes.map((s) => s.id),
+          branchIds: blueprint.scenes.flatMap((s) => s.branches.map((b) => b.id)),
+          avatarIds: avatars.map((a) => a.id),
+          existingText,
+        }),
+      ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('threadweaver', 'warn', `输出被截断（${why.slice(0, 60)}），先织 3 场`),
+    })
+
+    /* 本地引擎与「模型没织出可用支线」都会走到这里：不让它变成一个空步骤。
+       织不出来不是错误——玩家照样能玩，只是少了「只有我走得到」的那几步。 */
+    const woven = res.value ?? { threads: [], note: '这一轮没有织出可用的专属支线' }
+    spend(res.trace)
+    let count = 0
+    for (const t of woven.threads) {
+      const scene = blueprint.scenes.find((s) => s.id === t.sceneId)
+      if (!scene) continue
+      scene.branches.push(...t.branches)
+      count += t.branches.length
+    }
+    /* 补齐：模型很容易漏掉某一个主角（它没有偏心，只是没数清人数），
+       也可能忘了给能力织路。这里按数据本身补，不靠模型再想一遍——
+       「挑主角」如果挑到沈砚就只有干看着，那不是设计取舍，那是洞。 */
+    const filled = fillThreads(blueprint, avatars)
+    count += filled
+    if (filled) log('threadweaver', 'info', `补齐 ${filled} 条专属支线（有的主角被漏掉了）`)
+    if (count) {
+      log('threadweaver', 'info', `织出 ${count} 条专属支线，分布在 ${woven.threads.length} 场：只有对应的人看得见`)
+      artifact(
+        'threads',
+        woven.threads
+          .map((t) => {
+            const scene = blueprint.scenes.find((s) => s.id === t.sceneId)
+            return `【${scene?.title ?? t.sceneId}】${t.branches.map((b) => `${b.text}（${b.requires?.avatar ?? b.requires?.talent}）`).join(' / ')}`
+          })
+          .join('\n'),
+      )
+    } else {
+      log('threadweaver', 'warn', woven.note || '没能织出专属支线，其余部分不受影响')
+    }
+    return { woven: count, scenes: woven.threads.length, note: woven.note }
   })
 
   /* ── 8. 校验 ── */
@@ -933,6 +1177,75 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
     await enrichWithScriptor({ blueprint, characters: bible.characters, backend, runner, signal, sceneIds: addedIds })
     artifact('script', scriptPreview(blueprint))
     return stats
+  })
+
+  /* 新章节也要给已有的主角织专属支线，否则续编之后「只有我走得到」的路就断在旧章节里了 */
+  await step('threads', 'threadweaver', async () => {
+    const avatars = blueprint.avatars ?? []
+    if (!avatars.length) {
+      log('threadweaver', 'info', '这本书没有可扮演的主角，跳过专属支线')
+      return { woven: 0, scenes: 0, note: '跳过' }
+    }
+    const existingText = new Set(blueprint.scenes.flatMap((s) => s.branches.map((b) => b.text.replace(/\s+/g, ''))))
+    const res = await askJsonShrink<ThreadResult | null>({
+      backend,
+      agent: 'threadweaver',
+      system: agentSystem('threadweaver'),
+      build: (scale) => JSON.stringify({
+        task: 'threads',
+        title: meta.title,
+        author: meta.author,
+        genre: bible.genre,
+        tone: bible.tone,
+        avatars: avatars.map((a) => ({
+          id: a.id,
+          characterId: a.characterId,
+          name: bible.characters.find((c) => c.id === a.characterId)?.name ?? '',
+          drive: a.drive,
+          talents: a.talents.map((t) => ({ id: t.id, name: t.name, blurb: t.blurb })),
+        })),
+        characters: bible.characters.map((c) => ({ id: c.id, name: c.name, role: c.role, title: c.title })),
+        scenes: blueprint.scenes
+          .filter((s) => addedIds.includes(s.id))
+          .map((s) => ({
+            id: s.id,
+            title: s.title,
+            objective: s.objective,
+            participants: s.participants,
+            branches: s.branches.map((b) => ({ id: b.id, text: b.text, kind: b.kind, to: b.to })),
+          })),
+        stats: blueprint.systems.stats,
+        clocks: blueprint.systems.clocks,
+        ...(scale < 1 ? { brevity: '输出预算紧张：只挑 3 场、每个主角各 1 条。' } : {}),
+      }),
+      coerce: (v) =>
+        coerceThreads(v, {
+          characters: bible.characters,
+          items: bible.items,
+          statKeys: blueprint.systems.stats.map((s) => s.key),
+          clockKeys: blueprint.systems.clocks.map((c) => c.key),
+          sceneIds: blueprint.scenes.map((s) => s.id),
+          branchIds: blueprint.scenes.flatMap((s) => s.branches.map((b) => b.id)),
+          avatarIds: avatars.map((a) => a.id),
+          existingText,
+        }),
+      ...(signal ? { signal } : {}),
+      onShrink: (_s, why) => log('threadweaver', 'warn', `输出被截断（${why.slice(0, 60)}），先织 3 场`),
+    })
+    const woven = res.value ?? { threads: [], note: '这一轮没有织出可用的专属支线' }
+    spend(res.trace)
+    let count = 0
+    for (const t of woven.threads) {
+      /* 续编只允许往新场景里加，老场景已经被人读过甚至改过 */
+      if (!addedIds.includes(t.sceneId)) continue
+      const scene = blueprint.scenes.find((s) => s.id === t.sceneId)
+      if (!scene) continue
+      scene.branches.push(...t.branches)
+      count += t.branches.length
+    }
+    if (count) log('threadweaver', 'info', `新章节里织出 ${count} 条专属支线`)
+    else log('threadweaver', 'warn', woven.note || '新章节没有织出专属支线，其余部分不受影响')
+    return { woven: count, scenes: woven.threads.length, note: woven.note }
   })
 
   await step('validate', 'arbiter', async () => {

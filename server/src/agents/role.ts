@@ -205,7 +205,7 @@ export interface AskJsonOptions<T> extends Omit<RoleRunOptions, 'agent'> {
 
 /** 网络抖动、限流、网关 5xx：这些错不该让整次编译翻车，等一会儿再问一遍。 */
 const TRANSIENT =
-  /(connect timeout|timed out|timeout|econnreset|econnrefused|etimedout|socket hang up|fetch failed|network|429|500|502|503|504|internal server error|bad gateway|service unavailable|overloaded|超时|没有响应|网络|连接被重置|限流|稍后重试|服务不可用)/i
+  /(connect timeout|timed out|timeout|econnreset|econnrefused|etimedout|socket hang up|fetch failed|network|429|500|502|503|504|internal server error|bad gateway|service unavailable|overloaded|terminated|other side closed|und_err_socket|und_err_connect_timeout|premature close|aborted|超时|没有响应|网络|连接被重置|连接中断|限流|稍后重试|服务不可用)/i
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export interface AskJsonResult<T> {

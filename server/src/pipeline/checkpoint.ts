@@ -13,7 +13,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import type { Character, GameLocation } from '../../../shared/types.ts'
+import type { Avatar, Character, GameLocation } from '../../../shared/types.ts'
 import type { MetaOut, WorldOut } from './coerce.ts'
 import type { LevelOut } from './compile.ts'
 import { projectDir } from '../store/projects.ts'
@@ -34,6 +34,8 @@ export interface Checkpoint {
   plot?: GameLocation[]
   /** 关卡分卷结果，键是 `from-to`（章节区间的 0 基下标） */
   level?: Record<string, LevelOut>
+  /** 主角铸形结果：重跑时复用它，否则玩家已经选过的人会凭空消失 */
+  avatars?: Avatar[]
 }
 
 const VERSION = 1
@@ -78,7 +80,7 @@ export function checkpointSteps(cp: Checkpoint | null): string[] {
   if (cp.tone) out.push('tone')
   if (cp.world) out.push('world')
   if (cp.cast?.length) out.push('cast')
+  if (cp.avatars?.length) out.push('avatar')
   if (cp.plot?.length) out.push('plot')
   if (cp.level && Object.keys(cp.level).length) out.push('level')
-  return out
-}
+  return out}

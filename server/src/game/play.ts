@@ -28,6 +28,7 @@ import {
   requirementGap,
   roll,
   scene as sceneOf,
+  talentBonus,
 } from './engine.ts'
 
 /** 玩家点了走不通的选项时抛出，API 层翻成 400。 */
@@ -59,8 +60,15 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   if (!target) throw new PlayError('这个选项指向的场景不存在，请重新编译这本书')
 
   const turn = prev.turn + 1
+  /* 检定吃主角能力的常驻加值：这就是「选一项能力」在规则上的重量 */
   const check = branch.check
-    ? roll({ seed: `${session.id}:${turn}:${branch.id}`, stat: branch.check.stat, dc: branch.check.dc, state: prev })
+    ? roll({
+        seed: `${session.id}:${turn}:${branch.id}`,
+        stat: branch.check.stat,
+        dc: branch.check.dc,
+        state: prev,
+        bonus: talentBonus(blueprint, prev, branch.check.stat),
+      })
     : undefined
 
   let delta: StateDelta = {}
