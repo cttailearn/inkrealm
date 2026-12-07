@@ -9,11 +9,13 @@
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type {
+  Blueprint,
   BranchDraft,
   CompileEvent,
   EditResult,
   ProjectMeta,
   ProviderInfo,
+  ReadResponse,
   SaveInfo,
   ScenePatch,
   SessionData,
@@ -22,13 +24,28 @@ import type {
 } from '../../../shared/types.ts'
 import { talentSummary } from '../../../shared/types.ts'
 import { runCompile, extendCompile } from '../pipeline/compile.ts'
+import { auditBlueprint } from '../pipeline/audit.ts'
 import { classifyFailure } from '../pipeline/failure.ts'
 import { splitNovel } from '../pipeline/chapters.ts'
-import { PlayError, playTurn } from '../game/play.ts'
-import { avatarOptions, branchChoices, initState } from '../game/engine.ts'
+import { PlayError, playTurn, readOn } from '../game/play.ts'
+import { advanceReading, avatarOptions, branchChoices, initState } from '../game/engine.ts'
 import { viewScene } from '../pipeline/variants.ts'
 import { makeBackend } from '../llm/backend.ts'
-import { EditError, addBranch, patchScene, removeBranch, repairBranchIds, suggestBranches, updateBranch } from '../edit/ops.ts'
+import {
+  EditError,
+  acceptProposal,
+  addBranch,
+  listProposals,
+  mergeScenes,
+  patchScene,
+  rejectProposal,
+  removeBranch,
+  removeScene,
+  repairBranchIds,
+  splitScene,
+  suggestBranches,
+  updateBranch,
+} from '../edit/ops.ts'
 import { resolveOmission, scriptOf } from '../pipeline/beats.ts'
 import { ASSETS_DIR } from '../util/fsx.ts'
 import { readText } from '../util/fsx.ts'
@@ -568,12 +585,19 @@ api.post('/projects/:id/sessions', async (c) => {
   writeMeta({ ...meta, hasSave: true, updatedAt: nowIso() })
 
   const opening = blueprint.scenes.find((s) => s.id === session.state.sceneId)
+  /* 开局先读第一口气：读到第一个段内选择点为止（没有选择点就是整场）。
+     这样一开场就能选，而不是先读完两万字。 */
+  const first = advanceReading(blueprint, session.state)
+  session.state = first.state
+  writeSession(session)
   // 开场选项直接来自第一场设计好的分支，玩家不用先想「我该打什么字」
-  const starters = branchChoices(blueprint, session.state)
+  const starters = branchChoices(blueprint, first.state)
   const person = avatar ? bible.characters.find((ch) => ch.id === avatar.characterId) : undefined
   const talent = avatar?.talents.find((t) => t.id === talentId)
   /* 开场也可能有变体：用你选的身份走进第一页，读到的可能与原文不同 */
-  const openingView = opening ? viewScene(opening, session.state) : null
+  const openingView = opening ? viewScene(opening, first.state) : null
+  const firstPassage = (openingView?.passage ?? []).slice(first.from, first.upto)
+  const firstText = firstPassage.join('')
   return c.json({
     session,
     opening: {
@@ -583,10 +607,16 @@ api.post('/projects/:id/sessions', async (c) => {
       sceneId: session.state.sceneId,
       locationId: session.state.locationId,
       actId: session.state.actId,
-      passage: openingView?.passage ?? [],
-      lines: opening?.lines ?? [],
-      script: opening ? scriptOf(blueprint, opening.id, bible.characters) : [],
+      passage: firstPassage,
+      lines: (opening?.lines ?? []).filter((l) => firstText.includes(l.line)),
+      script: opening
+        ? scriptOf(blueprint, opening.id, bible.characters).filter((b) =>
+            typeof b.para === 'number' ? b.para >= first.from && b.para < first.upto : firstText.includes(b.text.slice(0, 8)),
+          )
+        : [],
       choices: starters,
+      checkpoint: first.checkpoint ?? null,
+      remaining: first.remaining,
       actor: avatar
         ? {
             avatarId: avatar.id,
@@ -622,6 +652,33 @@ api.get('/projects/:id/sessions/:sid', (c) => {
   const session = readSession(c.req.param('id'), c.req.param('sid'))
   if (!session) return c.json({ error: '存档不存在' }, 404)
   return c.json({ session })
+})
+
+/** 接着往下读：只推进阅读游标，不消耗回合、不掷骰、不改数值，游玩期零模型调用。 */
+api.post('/projects/:id/sessions/:sid/read', (c) => {
+  const projectId = c.req.param('id')
+  const sessionId = c.req.param('sid')
+  const bible = readBible(projectId)
+  const blueprint = readBlueprint(projectId)
+  const session = readSession(projectId, sessionId)
+  if (!bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
+  if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
+  try {
+    const result = readOn({ session, bible, blueprint })
+    writeSession(session)
+    return c.json({
+      state: result.state,
+      passage: result.passage,
+      beats: result.beats,
+      npcs: result.npcs,
+      checkpoint: result.checkpoint ?? null,
+      remaining: result.remaining,
+      choices: result.choices,
+    } satisfies ReadResponse)
+  } catch (err) {
+    if (err instanceof PlayError) return c.json({ error: err.message }, 400)
+    return c.json({ error: truncate(err instanceof Error ? err.message : String(err), 400) }, 500)
+  }
 })
 
 api.post('/projects/:id/sessions/:sid/turn', async (c) => {
@@ -740,7 +797,7 @@ api.delete('/projects/:id/scenes/:sid/branches/:bid', (c) => {
   }
 })
 
-/** AI 补分支：只在编辑器里点按钮时调用模型，游玩期没有任何智能体。 */
+/** AI 补分支：只在编辑器里点按钮时调用模型，游玩期没有任何智能体。提议制——点头才进选项。 */
 api.post('/projects/:id/scenes/:sid/suggest', async (c) => {
   const found = needBlueprint(c.req.param('id'))
   if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
@@ -759,12 +816,103 @@ api.post('/projects/:id/scenes/:sid/suggest', async (c) => {
     })
     writeBlueprint(c.req.param('id'), found.blueprint)
     writeMeta({ ...found.meta, updatedAt: nowIso() })
-    return c.json({ branches: res.branches, note: res.note, blueprint: found.blueprint })
+    return c.json({ proposals: res.proposals, note: res.note, blueprint: found.blueprint })
   } catch (err) {
     if (err instanceof EditError) return c.json({ error: err.message }, 400)
     const message = err instanceof Error ? err.message : String(err)
     return c.json({ error: truncate(`补分支失败：${message}`, 400) }, 500)
   }
+})
+
+/* 提议：AI 补出来的分支先停在这里，作者点头才真的进选项 */
+api.get('/projects/:id/proposals', (c) => {
+  const found = needBlueprint(c.req.param('id'))
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const sceneId = c.req.query('sceneId')
+  return c.json({ proposals: listProposals(found.blueprint, sceneId || undefined) })
+})
+
+api.post('/projects/:id/proposals/:pid', async (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as { accept?: boolean }
+  try {
+    if (body.accept === false) {
+      const proposal = rejectProposal(found.blueprint, c.req.param('pid'))
+      writeBlueprint(projectId, found.blueprint)
+      writeMeta({ ...found.meta, updatedAt: nowIso() })
+      return c.json({ proposal, blueprint: found.blueprint })
+    }
+    const branch = acceptProposal(found.blueprint, c.req.param('pid'))
+    const proposal = (found.blueprint.proposals ?? []).find((p) => p.id === c.req.param('pid'))
+    writeBlueprint(projectId, found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso() })
+    return c.json({ proposal, branch, blueprint: found.blueprint })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+/* 场景拆分 / 合并 / 删除：只搬动原文段落的归属，一个字都不改 */
+api.post('/projects/:id/scenes/:sid/split', async (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as { atPara?: number }
+  try {
+    const res = splitScene(found.blueprint, c.req.param('sid'), Number(body.atPara))
+    writeBlueprint(projectId, found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso(), stats: { ...found.meta.stats, scenes: found.blueprint.scenes.length } })
+    return c.json({ blueprint: found.blueprint, scene: res.first, created: res.second })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+api.post('/projects/:id/scenes/:sid/merge', async (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const body = (await c.req.json().catch(() => ({}))) as { into?: string }
+  try {
+    const scene = mergeScenes(found.blueprint, c.req.param('sid'), String(body.into ?? ''))
+    writeBlueprint(projectId, found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso(), stats: { ...found.meta.stats, scenes: found.blueprint.scenes.length } })
+    return c.json({ blueprint: found.blueprint, scene })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+api.delete('/projects/:id/scenes/:sid', (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  try {
+    const scene = removeScene(found.blueprint, c.req.param('sid'))
+    writeBlueprint(projectId, found.blueprint)
+    writeMeta({ ...found.meta, updatedAt: nowIso(), stats: { ...found.meta.stats, scenes: found.blueprint.scenes.length } })
+    return c.json({ blueprint: found.blueprint, removed: scene })
+  } catch (err) {
+    if (err instanceof EditError) return c.json({ error: err.message }, 400)
+    throw err
+  }
+})
+
+/* 结构体检：纯代码算出来的确定性检查，改完蓝图随时重跑 */
+api.get('/projects/:id/audit', (c) => {
+  const projectId = c.req.param('id')
+  const found = needBlueprint(projectId)
+  if (!found) return c.json({ error: '蓝图不存在，先把这本书编译完' }, 404)
+  const bible = readBible(projectId) ?? undefined
+  const report = auditBlueprint(found.blueprint, bible)
+  found.blueprint.audit = report
+  writeBlueprint(projectId, found.blueprint)
+  return c.json({ audit: report })
 })
 
 /* 删除提议：编译期或分镜师说「这一句可以省」，只有作者点确认才真的从原文里拿掉 */

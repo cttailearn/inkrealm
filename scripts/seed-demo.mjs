@@ -29,6 +29,8 @@ while (true) {
   for (const chunk of chunks) {
     const data = chunk.replace(/^data:\s*/, '').trim()
     if (!data || data === '[done]') continue
+    /* 心跳长这样：`data: : keep`——不是 JSON，跳过就好 */
+    if (!data.startsWith('{')) continue
     const ev = JSON.parse(data)
     if (ev.type === 'error') console.log('编译错误:', ev.message)
   }

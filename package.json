@@ -25,7 +25,8 @@
     "check:variant": "node --experimental-strip-types scripts/variant-offline.mjs",
     "check:extend": "node scripts/extend-check.mjs",
     "check:shelf": "node scripts/shelf-check.mjs",
-    "check:wheel": "node scripts/wheel-check.mjs && node scripts/wheel-gesture-check.mjs"
+    "check:wheel": "node scripts/wheel-check.mjs && node scripts/wheel-gesture-check.mjs",
+    "check:read": "node scripts/read-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

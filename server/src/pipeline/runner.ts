@@ -44,6 +44,8 @@ export function makeRunner(
   defs: StepDef[],
   emit: (event: CompileEvent) => void,
   onProgress?: (progress: number, label: string) => void,
+  /** 一步跑完之后的通知：用来记「这一步是用什么配方跑的」 */
+  onStepDone?: (id: string) => void,
 ): Runner {
   const steps = stepDefsFor(defs)
   const state: CompileState = { steps, log: [], artifacts: [], progress: 0, startedAt: Date.now() }
@@ -80,6 +82,11 @@ export function makeRunner(
       state.progress = Math.round((done / Math.max(1, steps.length)) * 100)
       emit({ type: 'step', step: { ...ref } })
       publish()
+      try {
+        onStepDone?.(id)
+      } catch {
+        /* 记录配方失败不该让编译挂掉 */
+      }
       return out
     } catch (err) {
       ref.status = 'error'

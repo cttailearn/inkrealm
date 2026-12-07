@@ -5,7 +5,12 @@ import { parseJsonLoose, extractBalanced, asStringArray } from '../src/util/json
 import { splitNovel } from '../src/pipeline/chapters.ts'
 import { analyzeNovel } from '../src/llm/local/analyze.ts'
 import { generateLocal } from '../src/llm/local/engine.ts'
-import { coerceCast, coerceLevel, coerceDelta } from '../src/pipeline/coerce.ts'
+import { coerceCast, coerceLevel, coerceDelta, coerceSceneBranches, coerceRoster, coerceCheckpoints, enforceCanon } from '../src/pipeline/coerce.ts'
+import { isCoerceFailure } from '../src/util/coerce-result.ts'
+import { auditBlueprint } from '../src/pipeline/audit.ts'
+import { buildRecipe, recipeDiff, recipeKey } from '../src/pipeline/recipe.ts'
+import { readOn } from '../src/game/play.ts'
+import type { Branch, Character, Checkpoint, GameLocation, Scene, Settings } from '../../shared/types.ts'
 import { attachPassages } from '../src/pipeline/passage.ts'
 import { applyEdits, coerceEdits } from '../src/pipeline/adapt.ts'
 import { playTurn, PlayError } from '../src/game/play.ts'
@@ -1148,4 +1153,379 @@ test('playTurn：没有变体命中就不写 variantIds——那意味着每个�
   assert.equal(res.record.variantIds, undefined)
   assert.equal(res.record.variantEdits, undefined)
   assert.deepEqual(res.record.passage, w.blueprint.scenes[1]!.passage)
+})
+
+/* ───────────── 结构体检：规则算的，不是模型说的 ───────────── */
+
+test('auditBlueprint：干净的一本，体检不报错', () => {
+  const w = tinyWorld()
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const errors = report.issues.filter((i) => i.severity === 'error')
+  assert.deepEqual(errors, [])
+})
+
+test('auditBlueprint：指向不存在场景的选项被标成必须修，且说清改哪一个', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes[0]!.branches[0]!.to = 'scene_ghost'
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const bad = report.issues.find((i) => i.code === 'dangling-branch')
+  assert.ok(bad)
+  assert.equal(bad!.severity, 'error')
+  assert.equal(bad!.sceneId, 's1')
+  assert.equal(bad!.branchId, 'br_1')
+  assert.match(bad!.fix ?? '', /s1|s2/)
+})
+
+test('auditBlueprint：两条原典分支会让主线分裂，只报警不拦', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes[0]!.branches.push({ id: 'br_extra', text: '另一条正史', intent: '', kind: 'canon' as const, to: 's2' })
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'multi-canon')
+  assert.ok(issue)
+  assert.equal(issue!.severity, 'warn')
+  /* 原典一条都不少：不是 error，不阻止成书 */
+  assert.equal(report.issues.filter((i) => i.severity === 'error').length, 0)
+})
+
+test('auditBlueprint：走不到的场景会被指出来', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes.push({
+    ...w.blueprint.scenes[1]!,
+    id: 's3',
+    title: '孤岛',
+    branches: [{ id: 'br_9', text: '回去', intent: '', kind: 'canon' as const, to: 's1' }],
+  })
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'unreachable-scene')
+  assert.ok(issue)
+  assert.equal(issue!.sceneId, 's3')
+})
+
+test('auditBlueprint：段内选择点的锚点对不上正文就是必须修', () => {
+  const w = tinyWorld()
+  ;(w.blueprint.scenes[0] as { checkpoints?: unknown[] }).checkpoints = [
+    {
+      id: 'cp_x',
+      anchor: '一句正文里根本没有的话',
+      para: 0,
+      branches: [{ id: 'cpb_1', text: '往前', intent: '', kind: 'canon' as const, to: 's2' }],
+    },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'checkpoint-anchor')
+  assert.ok(issue)
+  assert.equal(issue!.severity, 'error')
+  assert.equal(issue!.checkpointId, 'cp_x')
+})
+
+test('auditBlueprint：引导了不存在的属性键，会被认出来', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes[0]!.branches[0]!.check = { stat: 'lucky', dc: 10 }
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'check-stat-unknown')
+  assert.ok(issue)
+  assert.equal(issue!.severity, 'error')
+})
+
+test('auditBlueprint：同样的蓝图永远得到同样的结论（只有 at 变）', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes[0]!.branches[0]!.to = 'scene_ghost'
+  const a = auditBlueprint(w.blueprint as never, w.bible as never)
+  const b = auditBlueprint(w.blueprint as never, w.bible as never)
+  assert.deepEqual(a.issues, b.issues)
+  assert.equal(a.rules, b.rules)
+})
+
+/* ───────────── 逐场选项趟 ───────────── */
+
+test('coerceSceneBranches：悬空目标被丢掉，能用的才留下', () => {
+  const out = coerceSceneBranches(
+    {
+      branches: [
+        { text: '循着原典往下读', to: 's2', kind: 'canon' },
+        { text: '去一个不存在的地方', to: 'nowhere' },
+      ],
+    },
+    { sceneId: 's1', targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(!isCoerceFailure(out))
+  const list = out as Branch[]
+  assert.equal(list.length, 1)
+  assert.equal(list[0]!.to, 's2')
+  assert.equal(list[0]!.kind, 'canon')
+  assert.match(list[0]!.id, /^br_s1_/)
+})
+
+test('coerceSceneBranches：一条都不合格时，说清每条为什么被丢', () => {
+  const out = coerceSceneBranches(
+    { branches: [{ text: '出海', to: 'nowhere' }] },
+    { sceneId: 's1', targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(isCoerceFailure(out))
+  const fail = out as { issues: string[] }
+  assert.match(fail.issues.join('\n'), /nowhere/)
+})
+
+test('coerceSceneBranches：这一场一定有且只有一条 canon，而且指向下一场', () => {
+  const out = coerceSceneBranches(
+    {
+      branches: [
+        { text: '绕个远路', to: 's1', kind: 'side' },
+        { text: '往前', to: 's2', kind: 'side' },
+        { text: '第三条', to: 's2', kind: 'canon' },
+      ],
+    },
+    { sceneId: 's1', targets: ['s1', 's2'], nextId: 's2' },
+  )
+  const list = out as Branch[]
+  const canons = list.filter((b) => b.kind === 'canon')
+  assert.equal(canons.length, 1)
+  assert.equal(canons[0]!.to, 's2')
+})
+
+test('coerceSceneBranches：已有的同一句话不会被重复生成', () => {
+  const out = coerceSceneBranches(
+    { branches: [{ text: '往前', to: 's2', kind: 'canon' }] },
+    { sceneId: 's1', targets: ['s1', 's2'], nextId: 's2', existingText: ['往前'] },
+  )
+  assert.ok(isCoerceFailure(out))
+})
+
+/* ───────────── enforceCanon ───────────── */
+
+test('enforceCanon： pointing at the next scene wins, others degrade to side', () => {
+  const scene = {
+    id: 's1',
+    branches: [
+      { id: 'a', text: 'A', intent: '', kind: 'canon' as const, to: 's9' },
+      { id: 'b', text: 'B', intent: '', kind: 'canon' as const, to: 's2' },
+      { id: 'c', text: 'C', intent: '', kind: 'secret' as const, to: 's3', requires: { stat: 'insight', min: 5 } },
+    ],
+  } as never as Scene
+  enforceCanon(scene, 's2')
+  assert.equal(scene.branches.filter((b) => b.kind === 'canon').length, 1)
+  assert.equal(scene.branches.find((b) => b.id === 'b')!.kind, 'canon')
+  assert.equal(scene.branches.find((b) => b.id === 'a')!.kind, 'side')
+  /* secret 不动：它本来就不是主线 */
+  assert.equal(scene.branches.find((b) => b.id === 'c')!.kind, 'secret')
+})
+
+test('enforceCanon：没有一条指向下一场时，也保住恰好一条 canon', () => {
+  const scene = {
+    id: 's1',
+    branches: [
+      { id: 'a', text: 'A', intent: '', kind: 'canon' as const, to: 's9' },
+      { id: 'b', text: 'B', intent: '', kind: 'canon' as const, to: 's3' },
+    ],
+  } as never as Scene
+  enforceCanon(scene, 's2')
+  assert.equal(scene.branches.filter((b) => b.kind === 'canon').length, 1)
+})
+
+/* ───────────── 卷宗官 ───────────── */
+
+test('coerceRoster：只补新出场的人，且绝不产生第二个 player', () => {
+  const out = coerceRoster(
+    {
+      characters: [
+        { name: '沈砚' },
+        { name: '柳无咎', role: 'player' },
+      ],
+      locations: [{ name: '沉钟渡' }],
+      ledger: { summary: '这一卷在雾里走完了' },
+    },
+    { knownNames: ['沈砚'], knownPlaces: [], from: 1, to: 6, usedLocationIds: ['loc_1'] },
+  )
+  assert.ok(!isCoerceFailure(out))
+  const res = out as { characters: Character[]; locations: GameLocation[] }
+  assert.deepEqual(
+    res.characters.map((c) => c.name),
+    ['柳无咎'],
+  )
+  assert.equal(res.characters[0]!.role, 'ally')
+  assert.equal(res.locations.length, 1)
+})
+
+test('coerceRoster：新地点 id 撞车时自动换一个后缀', () => {
+  const out = coerceRoster(
+    {
+      characters: [],
+      locations: [{ id: 'loc_1', name: '沉钟渡' }],
+      ledger: { summary: '这一卷在雾里走完了' },
+    },
+    { knownNames: [], knownPlaces: [], from: 1, to: 6, usedLocationIds: ['loc_1'] },
+  )
+  const res = out as { locations: GameLocation[] }
+  assert.equal(res.locations.length, 1)
+  assert.notEqual(res.locations[0]!.id, 'loc_1')
+})
+
+test('coerceRoster：什么都给不出来时说清楚要什么', () => {
+  const out = coerceRoster(
+    { characters: [], locations: [] },
+    { knownNames: [], knownPlaces: [], from: 1, to: 6, usedLocationIds: [] },
+  )
+  assert.ok(isCoerceFailure(out))
+  assert.match((out as { issues: string[] }).issues.join('\n'), /ledger\.summary/)
+})
+
+/* ───────────── 段内选择点 ───────────── */
+
+function tinyScene() {
+  return {
+    id: 's1',
+    passage: ['钟响了十七下。雾从台阶底下漫上来，把灯罩啃掉一圈。', '徐婆婆没有说话，只把手往袖子里收了收。'],
+  } as never as Scene
+}
+
+test('coerceCheckpoints：锚点逐字存在才算，para 由正文算出来', () => {
+  const out = coerceCheckpoints(
+    {
+      checkpoints: [
+        {
+          anchor: '雾从台阶底下漫上来，把灯罩啃掉一圈',
+          branches: [{ text: '往上看', to: 's2', kind: 'canon' }],
+        },
+      ],
+    },
+    { scene: tinyScene(), targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(!isCoerceFailure(out))
+  const list = out as Checkpoint[]
+  assert.equal(list.length, 1)
+  assert.equal(list[0]!.para, 0)
+  assert.equal(list[0]!.branches[0]!.kind, 'canon')
+  assert.match(list[0]!.id, /^cp_s1_/)
+})
+
+test('coerceCheckpoints：锚点在正文里找不到就丢掉这个选择点，不凭空插位置', () => {
+  const out = coerceCheckpoints(
+    {
+      checkpoints: [
+        { anchor: '这句话正文里根本没有出现过吧', branches: [{ text: '走', to: 's2', kind: 'canon' }] },
+      ],
+    },
+    { scene: tinyScene(), targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(isCoerceFailure(out))
+  assert.match((out as { issues: string[] }).issues.join('\n'), /逐字找不到/)
+})
+
+test('coerceCheckpoints：锚点太短不算——八个字定不住一个位置', () => {
+  const out = coerceCheckpoints(
+    { checkpoints: [{ anchor: '钟响了', branches: [{ text: '走', to: 's2', kind: 'canon' }] }] },
+    { scene: tinyScene(), targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(isCoerceFailure(out))
+})
+
+test('coerceCheckpoints：多个选择点按段号排序，读起来才顺', () => {
+  const out = coerceCheckpoints(
+    {
+      checkpoints: [
+        {
+          anchor: '徐婆婆没有说话，只把手往袖子里收了收',
+          branches: [{ text: '问她', to: 's2', kind: 'canon' }],
+        },
+        {
+          anchor: '雾从台阶底下漫上来，把灯罩啃掉一圈',
+          branches: [{ text: '看雾', to: 's2', kind: 'canon' }],
+        },
+      ],
+    },
+    { scene: tinyScene(), targets: ['s1', 's2'], nextId: 's2' },
+  )
+  const list = out as Checkpoint[]
+  assert.equal(list.length, 2)
+  assert.deepEqual(
+    list.map((c) => c.para),
+    [0, 1],
+  )
+})
+
+/* ───────────── 配方指纹 ───────────── */
+
+function tinySettings(over: Record<string, unknown> = {}) {
+  return {
+    provider: 'inkrealm-local',
+    model: 'inkrealm-storyteller',
+    apiKey: '',
+    baseUrl: '',
+    temperature: 0.85,
+    lang: 'zh-CN',
+    speed: 'full',
+    verbosity: 'normal',
+    chaptersPerBatch: 6,
+    scenesPerBatch: 6,
+    levelConcurrency: 2,
+    timeoutSec: 600,
+    maxTokens: 16384,
+    maxTurns: 60,
+    reasoning: false,
+    ...over,
+  } as never as Settings
+}
+
+test('buildRecipe + recipeKey：同样的设置得到同样的键', () => {
+  const a = recipeKey(buildRecipe(tinySettings()))
+  const b = recipeKey(buildRecipe(tinySettings()))
+  assert.equal(a, b)
+})
+
+test('recipeKey：换模型就换配方——前后半本不能混着写', () => {
+  const a = recipeKey(buildRecipe(tinySettings()))
+  const b = recipeKey(buildRecipe(tinySettings({ model: 'deepseek-v4.1-flash' })))
+  assert.notEqual(a, b)
+})
+
+test('recipeKey：温度差一点点也算换配方，但两位小数以内不算', () => {
+  const a = recipeKey(buildRecipe(tinySettings({ temperature: 0.85 })))
+  const same = recipeKey(buildRecipe(tinySettings({ temperature: 0.8500001 })))
+  const diff = recipeKey(buildRecipe(tinySettings({ temperature: 0.9 })))
+  assert.equal(a, same)
+  assert.notEqual(a, diff)
+})
+
+test('recipeDiff：把改动翻译成人话，而不是一串哈希', () => {
+  const diff = recipeDiff(buildRecipe(tinySettings()), buildRecipe(tinySettings({ model: 'glm-4.7' })))
+  assert.ok(diff.some((x) => /模型/.test(x)))
+  assert.ok(diff.length > 0)
+})
+
+/* ───────────── 阅读游标与段内选择点 ───────────── */
+
+test('readOn：一口气读到下一个段内选择点，不消耗回合、不改数值', () => {
+  const w = tinyWorld()
+  /* 铺长一点：两个选择点之间才有「还剩多少段」可数 */
+  w.blueprint.scenes[0]!.passage = [
+    '钟响了十七下。',
+    '雾从台阶底下漫上来，把灯罩啃掉一圈。',
+    '徐婆婆没有说话，只把手往袖子里收了收。',
+    '台阶下的水洼里映着一点灯光，晃了两下就不见了。',
+  ]
+  const scene = w.blueprint.scenes[0] as { checkpoints?: Checkpoint[] }
+  scene.checkpoints = [
+    {
+      id: 'cp_1',
+      anchor: '雾从台阶底下漫上来，把灯罩啃掉一圈',
+      para: 1,
+      branches: [{ id: 'cpb_1', text: '继续', intent: '', kind: 'canon' as const, to: 's2' }],
+    },
+  ]
+  const session = {
+    id: 'sess_3',
+    projectId: 'p1',
+    state: initState(w.bible as never, w.blueprint as never),
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const first = readOn({ session: session as never, bible: w.bible as never, blueprint: w.blueprint as never })
+  assert.equal(first.state.turn, 0, '读一页不算一回合')
+  assert.equal(first.state.sceneId, 's1', '还没选，就别挪场')
+  assert.ok(first.passage.length >= 1)
+  /* 停在第 1 段之后：这一口读了两段，本场还剩两段 */
+  assert.equal(first.passage.length, 2)
+  assert.equal(first.remaining, 2)
+  assert.equal(first.checkpoint?.id, 'cp_1')
 })

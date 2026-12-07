@@ -42,7 +42,8 @@ page.on('console', (msg) => {
 page.on('pageerror', (err) => console.log('  [pageerror]', err.message.slice(0, 200)))
 
 /**
- * 一场原文分几屏读，读完才给选项——所以每次选之前先把这一场翻完（左右翻屏）。
+ * 一场原文分几屏读。读到最后会露出「接着往下读」或选项——
+ * 段内选择点上会先给选项（这一句就能选），章末才给章末分支。
  * 注意：选项页虽然还在右边界之外，DOM 里已经存在了，所以不能用「有没有 .choice-row」判断，
  * 要看「下一屏」按钮是不是已经到头。
  */
@@ -54,6 +55,19 @@ const readAll = async () => {
     await page.waitForTimeout(80)
   }
   await page.waitForTimeout(200)
+}
+
+/** 有「接着往下读」就点它，直到踩到选择点或本场读完。 */
+const readOn = async () => {
+  for (let i = 0; i < 12; i++) {
+    const btn = page.locator('.read-sheet .read-next')
+    if (!(await btn.count())) return false
+    await btn.first().scrollIntoViewIfNeeded()
+    await btn.first().click()
+    await page.waitForTimeout(500)
+    await readAll()
+  }
+  return true
 }
 
 let n = 0
@@ -122,6 +136,17 @@ await playBtn.waitFor({ timeout: 120000 })
 await shot('compile-done')
 
 await playBtn.click()
+/* 「开始游玩」先问「这一次，你是谁」：挑一个人、挑一手能力，才真正翻到第一页。
+   注意：阅读页的 DOM 其实已经在弹窗下面了，所以不能靠等 .reader-flow 判断这一步过去了，
+   必须显式把这个弹窗点掉，否则它会一直盖在上面挡住选项的点击。 */
+const picker = page.locator('.picker').first()
+const hasPicker = await picker.waitFor({ timeout: 8000 }).then(() => true).catch(() => false)
+if (hasPicker) {
+  await shot('game-picker')
+  await page.getByRole('button', { name: /就这么走进这本书/ }).first().click()
+  await picker.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {})
+  await page.waitForTimeout(500)
+}
 await page.locator('.reader-flow').first().waitFor({ timeout: 20000 })
 await shot('game-opening')
 
@@ -133,7 +158,15 @@ await shot('game-reading')
 await readAll()
 await shot('game-choices')
 
-// 第一回合：点第一条（通常是「循着原典」），正文整段换成小说原文
+// 「接着往下读」：长章节不必一口气读完，读到段内选择点就停
+if (await page.locator('.read-sheet .read-next').count()) {
+  await page.locator('.read-sheet .read-next').first().click()
+  await page.waitForTimeout(700)
+  await readAll()
+  await shot('game-checkpoint')
+}
+
+// 第一回合：点第一条（通常是「先读下去」或「循着原典」），正文整段换成小说原文
 await page.locator('.choice-row').first().click()
 await page.locator('.choice-col .choice-row').first().waitFor({ timeout: 20000 })
 await page.waitForTimeout(400)
@@ -157,6 +190,13 @@ await shot('game-side-panel')
 await page.getByRole('button', { name: /编辑这一本的选项/ }).first().click()
 await page.locator('.editor-grid').first().waitFor({ timeout: 20000 })
 await shot('editor')
+
+// 结构体检：纯代码算出来的死路、悬空、锚点错位，一条条说清在哪一场
+if (await page.getByRole('button', { name: /^跑一次$/ }).count()) {
+  await page.getByRole('button', { name: /^跑一次$/ }).first().click()
+  await page.waitForTimeout(900)
+  await shot('editor-audit')
+}
 
 await page.locator('.editor-scene').nth(3).click()
 await page.getByPlaceholder(/想补什么路/).fill('想让主角先去问摆渡人，再决定要不要上船')

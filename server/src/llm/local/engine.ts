@@ -394,8 +394,7 @@ function genLevel(p: Payload): {
   opening: { sceneId: string; situation: string; hook: string }
   victory: string
   defeat: string
-} {
-  const analysis = analysisOf(p)
+} {  const analysis = analysisOf(p)
   const chars = asArray<Record<string, unknown>>(p['characters'])
   const locations = asArray<Record<string, unknown>>(p['locations'])
   const chapters = asArray<Record<string, unknown>>(p['chapters'])
@@ -468,56 +467,20 @@ function genLevel(p: Payload): {
       s.exits.push({ to: alt.id, label: '绕道去看看', condition: '无' })
     }
 
-    /* AVG 选项：一条跟着原典走，一条绕道回看，一条带检定，一条暗线。
-       游玩期不生成场景，所以每个 to 都必须落在真实场景上——实在没有下一场就回到起点。 */
-    const stat = s.check?.stat ?? 'insight'
-    const statLabel = STAT_LABELS[stat] ?? stat
-    const first = scenes[0]!
-    const fallbackTo = next?.id ?? first.id
-    const sideTo = alt?.id ?? prev?.id ?? fallbackTo
-    const branches: Branch[] = [
-      {
-        id: `br_${s.id}_canon`,
-        text: next ? `往${next.title}去` : '把这一夜走完',
-        intent: '跟随原著推进主线',
-        kind: 'canon',
-        to: fallbackTo,
-        covers: [0],
-      },
-      {
-        id: `br_${s.id}_side`,
-        text: alt ? `绕去${alt.title}看看` : prev ? `退回${prev.title}再看一眼` : `在${locName(s.locationId)}再走一圈`,
-        intent: '岔开主线，先摸清周围',
-        kind: 'side',
-        to: sideTo,
-        covers: [1],
-      },
-      {
-        id: `br_${s.id}_push`,
-        text: pick(
-          [`把话挑明，当面问清楚`, `直接问${npcNameOf(p, s.participants)}那句话`, `当场翻检那处痕迹`],
-          rng,
-        ),
-        intent: '正面推进，成败看这一下',
-        kind: 'canon',
-        to: fallbackTo,
-        check: { stat, dc: s.check?.dc ?? 11 },
-        effects: { stats: { [stat]: 1 } },
-        failEffects: { clocks: { danger: 1 }, stats: { will: -1 } },
-        covers: [2],
-      },
-      {
-        id: `br_${s.id}_secret`,
-        text: pick(['说出那个不该说的名字', '取出怀里那半枚东西', '问一句没人敢问的话'], rng),
-        intent: '触到原典之外的暗线',
-        kind: 'secret',
-        to: alt?.id ?? first.id,
-        requires: { stat, min: 7 },
-        hint: `${statLabel}不足 7，这句话你还问不出口`,
-        covers: [1, 2],
-      },
-    ]
-    s.branches = branches
+    /* 大纲趟不写选项：选项由 task="sceneBranches" 逐场再问一遍。 */
+    if (p['outline'] === true) continue
+
+    s.branches = localBranches({
+      self: s,
+      next,
+      prev,
+      alt,
+      first: scenes[0]!,
+      participants: s.participants,
+      characters: chars,
+      locationName: locName(s.locationId),
+      rng,
+    })
   }
   if (scenes.length && !scenes[scenes.length - 1]!.exits.length) {
     scenes[scenes.length - 1]!.exits.push({ to: scenes[0]!.id, label: '回到起点', condition: '无' })
@@ -653,6 +616,14 @@ export function generateLocal(rawJson: string): string {
       return JSON.stringify(genAvatars(payload))
     case 'level':
       return JSON.stringify(genLevel(payload))
+    case 'sceneBranches':
+      return JSON.stringify(genSceneBranches(payload))
+    case 'checkpoints':
+      return JSON.stringify(genCheckpoints(payload))
+    case 'roster':
+      return JSON.stringify(genRoster(payload))
+    case 'voice':
+      return JSON.stringify(genVoice(payload))
     case 'threads':
       return JSON.stringify(genThreads(payload))
     case 'validate':
@@ -966,6 +937,316 @@ function genThreads(p: Payload): { threads: unknown[]; note: string } {
 function avatarIndex(avatars: unknown[], a: unknown): number {
   const i = avatars.indexOf(a)
   return i < 0 ? 0 : i
+}
+
+/* ────────────────────────── 本地:选项文案 ────────────────────────── */
+
+/**
+ * 一场的选项：一条跟着原典走、一条绕道回看、一条带检定、一条暗线。
+ *
+ * 游玩期不生成场景，所以每个 to 都必须落在真实场景上——实在没有下一场就回到起点。
+ * 大纲趟（task="level"）与逐场选项趟（task="sceneBranches"）共用这一份逻辑，
+ * 免得离线模式在两个地方长出两种风格。
+ */
+function localBranches(input: {
+  self: Scene
+  next?: Scene | undefined
+  prev?: Scene | undefined
+  alt?: Scene | undefined
+  first: Scene
+  participants: string[]
+  characters: Record<string, unknown>[]
+  locationName: string
+  rng: () => number
+}): Branch[] {
+  const { self, next, prev, alt, first, participants, characters, locationName, rng } = input
+  const stat = self.check?.stat ?? 'insight'
+  const statLabel = STAT_LABELS[stat] ?? stat
+  const fallbackTo = next?.id ?? first.id
+  const sideTo = alt?.id ?? prev?.id ?? fallbackTo
+  const npc = (() => {
+    const hit = characters.find((c) => participants.includes(S(c['id'])))
+    return S(hit?.['name'], '在场的人')
+  })()
+  return [
+    {
+      id: `br_${self.id}_canon`,
+      text: next ? `往${next.title}去` : '把这一夜走完',
+      intent: '跟随原著推进主线',
+      kind: 'canon',
+      to: fallbackTo,
+      by: 'levelwright',
+      evidence: next ? `原文顺着往下走就是「${next.title}」` : '已经是最后一场，只能收束',
+      covers: [0],
+    },
+    {
+      id: `br_${self.id}_side`,
+      text: alt ? `绕去${alt.title}看看` : prev ? `退回${prev.title}再看一眼` : `在${locationName}再走一圈`,
+      intent: '岔开主线，先摸清周围',
+      kind: 'side',
+      to: sideTo,
+      by: 'levelwright',
+      evidence: '原著这一场没有直接写死下一步，绕道不违背原文',
+      covers: [1],
+    },
+    {
+      id: `br_${self.id}_push`,
+      text: pick([`把话挑明，当面问清楚`, `直接问${npc}那句话`, `当场翻检那处痕迹`], rng),
+      intent: '正面推进，成败看这一下',
+      kind: 'side',
+      to: fallbackTo,
+      by: 'levelwright',
+      evidence: '这一场里有人在场，把话挑明是原文里迟早要发生的一步',
+      check: { stat, dc: self.check?.dc ?? 11 },
+      effects: { stats: { [stat]: 1 } },
+      failEffects: { clocks: { danger: 1 }, stats: { will: -1 } },
+      covers: [2],
+    },
+    {
+      id: `br_${self.id}_secret`,
+      text: pick(['说出那个不该说的名字', '取出怀里那半枚东西', '问一句没人敢问的话'], rng),
+      intent: '触到原典之外的暗线',
+      kind: 'secret',
+      to: alt?.id ?? first.id,
+      by: 'levelwright',
+      evidence: '原文反复提到过这句没人敢问的话，但始终没让它出口',
+      requires: { stat, min: 7 },
+      hint: `${statLabel}不足 7，这句话你还问不出口`,
+      covers: [1, 2],
+    },
+  ]
+}
+
+/* ────────────────────────── sceneBranches（逐场选项趟） ────────────────────────── */
+
+/**
+ * 逐场写选项：离线版按这一场已有的人物、出口与下一场生成。
+ *
+ * 任务包里给的是 targets（合法目标集合），所以每个 to 都落在真实场景上；
+ * 若 targets 里只有自己，就退回「接着往下读」——那也是真实的下一步。
+ */
+function genSceneBranches(p: Payload): { branches: Branch[] } {
+  const scene = asRecord(p['scene'])
+  const characters = asArray<Record<string, unknown>>(p['characters'])
+  const targets = A(p['targets'])
+  const selfId = S(scene['id'])
+  const nextId = S(p['nextId']) || (targets.find((t) => t && t !== selfId) ?? '')
+  const altId = targets.find((t) => t && t !== selfId && t !== nextId) ?? ''
+  const participants = asArray<unknown>(scene['participants']).map((x) => S(x))
+  const rng = seeded(`${selfId}:sceneBranches:${targets.join(',')}`)
+
+  const fake = (id: string, title: string): Scene => ({ id, title }) as Scene
+  const next = nextId ? fake(nextId, S(p['nextTitle'], '下一处')) : undefined
+  const alt = altId ? fake(altId, S(p['alternateTitle'], '另一处')) : undefined
+  return {
+    branches: localBranches({
+      self: { ...(scene as unknown as Scene), id: selfId },
+      ...(next ? { next } : {}),
+      ...(alt ? { alt } : {}),
+      first: fake(targets[0] ?? selfId, '起点'),
+      participants,
+      characters,
+      locationName: S(scene['locationName'], S(scene['title'], '这里')),
+      rng,
+    }),
+  }
+}
+
+/* ────────────────────────── checkpoints（段内选择点） ────────────────────────── */
+
+/**
+ * 段内选择点：离线版从正文里挑几句「问了话、动了手」的句子作为锚点。
+ *
+ * 锚点必须逐字来自 passage——引号句、带「问/说/道/忽然/却」的句子优先，
+ * 它们本来就是让人想插话的地方。
+ */
+function genCheckpoints(p: Payload): { checkpoints: unknown[] } {
+  const scene = asRecord(p['scene'])
+  const passage = A(scene['passage'])
+  const targets = A(p['targets'])
+  const selfId = S(scene['id'])
+  const nextId = S(p['nextId'])
+  const participants = asArray<unknown>(scene['participants']).map((x) => S(x))
+  const characters = asArray<Record<string, unknown>>(p['characters'])
+  const rng = seeded(`${selfId}:checkpoints`)
+
+  /** 从一段里切出一句可用的锚点：12-40 字，尽量以句号结尾 */
+  const anchorOf = (para: string): string | null => {
+    const sentences = splitSentences(para)
+    for (const raw of sentences) {
+      const line = raw.replace(/^[\s　]+|[\s　]+$/g, '')
+      if (line.length < 12) continue
+      return line.slice(0, 40)
+    }
+    return para.length >= 12 ? para.slice(0, 40) : null
+  }
+
+  const hot = (para: string): number => {
+    let score = 0
+    if (/[“「『"]/.test(para)) score += 3
+    if (/[？?]/.test(para)) score += 2
+    if (/(忽然|突然|却|但是|竟|原来|终于)/.test(para)) score += 2
+    score += Math.min(2, (para.match(/[，,。！？；;]/g) ?? []).length)
+    return score
+  }
+
+  const ranked = passage
+    .map((para, index) => ({ para, index, score: hot(para) }))
+    .filter((x) => x.para.length >= 12)
+  /* 选择点要铺在整场的阅读线上——只挑最热的几句会把三个选择点全挤进前三段，
+     读者刚坐下就被连着问三次。改成按段落区间分段，每段里挑最热的一句。 */
+  const want = Math.min(3, Math.max(1, Math.floor(ranked.length / 6)))
+  const bucket = Math.max(1, Math.floor(ranked.length / (want + 1)))
+  const chosen: typeof ranked = []
+  for (let b = 0; b < want; b++) {
+    const from = b * bucket + Math.floor(bucket / 3)
+    const to = (b + 1) * bucket + Math.floor(bucket / 3)
+    const inBucket = ranked.filter((x) => x.index >= from && x.index < to && !chosen.includes(x))
+    const best = inBucket.sort((a, b2) => b2.score - a.score || a.index - b2.index)[0]
+    if (best) chosen.push(best)
+  }
+  if (!chosen.length && ranked.length) chosen.push(ranked.sort((a, b2) => b2.score - a.score)[0]!)
+  const picked = chosen.sort((a, b2) => a.index - b2.index)
+
+  const out: Record<string, unknown>[] = []
+  const statLabelOf = (key: string): string => STAT_LABELS[key] ?? key
+  for (const item of picked) {
+    const anchor = anchorOf(item.para)
+    if (!anchor) continue
+    const sceneLike = { ...(scene as unknown as Scene), id: selfId }
+    const stat = sceneLike.check?.stat ?? 'insight'
+    const dc = sceneLike.check?.dc ?? 11
+    const npc = (() => {
+      const hit = characters.find((c) => participants.includes(S(c['id'])))
+      return S(hit?.['name'], '在场的人')
+    })()
+    /* 段内的选项全部留在本场：读者读到这一句就停，选完继续读剩下的原文。
+       如果把选项指向别的场景，本场后面几十段原文就再也读不到了——
+       那正是「不许私自删掉原文」要防的事。 */
+    const branches: Branch[] = [
+      {
+        id: `cpb_${selfId}_read`,
+        text: '先读下去',
+        intent: '接着读这一场的原文',
+        kind: 'canon',
+        to: selfId,
+        by: 'levelwright',
+        evidence: '原文还没读完，往下读是最自然的一步',
+      },
+      {
+        id: `cpb_${selfId}_act`,
+        text: pick([`停下来，当面问${npc}那句话`, '把手里那件东西翻过来看清楚', '按住心里的那点犹豫，先不动声色'], rng),
+        intent: '在原文这一句上做点什么，成败看这一下',
+        kind: 'side',
+        to: selfId,
+        by: 'levelwright',
+        evidence: '原文写到这里正好顿了一下，插一步不违背原文',
+        check: { stat, dc },
+        effects: { stats: { [stat]: 1 } },
+        failEffects: { clocks: { danger: 1 } },
+      },
+      {
+        id: `cpb_${selfId}_secret`,
+        text: pick(['说出那个不该说的名字', '问一句没人敢问的话'], rng),
+        intent: '触到原典之外的暗线',
+        kind: 'secret',
+        to: selfId,
+        by: 'levelwright',
+        evidence: '原文反复提过这句没人敢问的话，却始终没让它出口',
+        requires: { stat, min: 7 },
+        hint: `${statLabelOf(stat)}不足 7，这句话你还问不出口`,
+      },
+    ]
+    out.push({
+      anchor,
+      prompt: pick(['你要开口吗？', '到这里，你想做什么？', '停了一下——你要接话吗？'], rng),
+      branches,
+    })
+  }
+  return { checkpoints: out }
+}
+
+/* ────────────────────────── roster（卷宗官） ────────────────────────── */
+
+/** 卷宗官的离线版：从正文里抽这一卷新出现的名字与地名，写一句账本。 */
+function genRoster(p: Payload): {
+  characters: unknown[]
+  locations: unknown[]
+  ledger: Record<string, unknown>
+} {
+  const from = Math.max(1, Math.round(N(p['fromChapter'], 1)))
+  const to = Math.max(from, Math.round(N(p['toChapter'], from)))
+  const known = new Set(A(p['knownNames']).map((x) => x.replace(/\s+/g, '')))
+  const knownPlaces = new Set(A(p['knownPlaces']).map((x) => x.replace(/\s+/g, '')))
+  const analysis = analysisOf(p)
+  const rng = seeded(`roster:${from}:${to}`)
+
+  const fresh = analysis.names
+    .filter((n) => !known.has(n.name.replace(/\s+/g, '')))
+    .slice(0, 3)
+  const freshPlaces = analysis.places
+    .filter((n) => !knownPlaces.has(n.name.replace(/\s+/g, '')))
+    .slice(0, 2)
+
+  const characters = fresh.map((n, i) => ({
+    id: `char_r${from}_${i + 1}`,
+    name: n.name,
+    title: pick(['这一卷才露面的人', '原书里出现过几次的名字', '与主角擦肩而过的人'], rng),
+    role: 'neutral',
+    appearance: '原文没有细写他的样子，只留下一两处动作。',
+    personality: {
+      traits: [pick(['寡言', '警觉', '急躁', '客气而疏远'], rng)],
+      values: [pick(VALUES, rng)],
+      fears: [pick(FEARS, rng)],
+      voice: pick(VOICES, rng),
+    },
+    motivation: pick(MOTIVATIONS, rng),
+    firstChapter: from + Math.floor(rng() * Math.max(1, to - from + 1)),
+  }))
+  const locations = freshPlaces.map((n, i) => ({
+    id: `loc_r${from}_${i + 1}`,
+    name: n.name,
+    region: S(p['region'], '原文提到的地方'),
+    desc: `${n.name}在这一卷里被提到 ${n.count} 次。`,
+    atmosphere: pick(['安静', '潮', '风大', '有人守着'], rng),
+    danger: Math.floor(rng() * 3),
+    firstChapter: from,
+  }))
+  const summary = analysis.keywords.length
+    ? `第 ${from}–${to} 章：${analysis.keywords.slice(0, 4).join('、')}这些事一件接一件地压过来。`
+    : `第 ${from}–${to} 章：故事继续往前推。`
+  return {
+    characters,
+    locations,
+    ledger: {
+      summary,
+      present: analysis.names.slice(0, 5).map((n) => n.name),
+      departed: [],
+      open: analysis.keywords.slice(0, 3),
+      closed: [],
+    },
+  }
+}
+
+/* ────────────────────────── voice（台词归因） ────────────────────────── */
+
+/**
+ * 台词归因的离线版：只在前一句里出现过的人名里挑。
+ *
+ * 拿不准就不填——猜错比不填更糟，这一点与提示词里的要求一致。
+ */
+function genVoice(p: Payload): { assignments: unknown[] } {
+  const roster = A(p['names'])
+  const lines = asArray<Record<string, unknown>>(p['lines'])
+  const assignments: Record<string, unknown>[] = []
+  for (const line of lines) {
+    const id = S(line['id'])
+    if (!id) continue
+    const ctx = `${S(line['before'])} ${S(line['after'])}`
+    const hit = roster.find((name) => name && ctx.includes(name))
+    if (hit) assignments.push({ id, name: hit, why: `上下文里最近提到的名字是「${hit}」` })
+  }
+  return { assignments }
 }
 
 /** 本地引擎不做「改写原文」这件事：改编要求由真实模型在同一套 from→to 协议下执行。 */

@@ -12,11 +12,13 @@ import type {
   Beat,
   Blueprint,
   CheckOutcome,
+  Checkpoint,
   Choice,
   Ending,
   GameState,
   NpcLine,
   ProjectMeta,
+  ReadResponse,
   SaveInfo,
   SessionData,
   TurnRecord,
@@ -48,6 +50,9 @@ interface Opening {
   lines: NpcLine[]
   script?: Beat[]
   choices: Choice[]
+  /** 开场读到第一个段内选择点就停：剩下的段落要「接着往下读」才翻开 */
+  checkpoint?: Checkpoint | null
+  remaining?: number
   /** 这一局你扮演谁：老工程没有这个字段 */
   actor?: Actor
 }
@@ -447,6 +452,10 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [pendingPick, setPendingPick] = useState('')
+  /* 「接着往下读」读到的那几段。它不属于任何一回合——读不消耗回合、不掷骰、不改数值，
+     所以单独存一份，并且只在本场还没读完时才有东西。choices 来自服务端：
+     踩到段内选择点时给的就是那几条例外选项，不是章末的。 */
+  const [more, setMore] = useState<{ passage: string[]; beats: Beat[]; npcs: NpcLine[]; remaining: number; checkpointId?: string; checkpointAnchor?: string; choices?: Choice[] } | null>(null)
   const [saves, setSaves] = useState<SaveInfo[]>([])
   const [restartOpen, setRestartOpen] = useState(false)
   /* 正在改名的存档 id 与输入框里的草稿 */
@@ -483,10 +492,18 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   /** 把一份存档铺到界面上：段落、台词、当前选项、结局。 */
   const applySession = useCallback((data: Blueprint, saved: SessionData) => {
     setSession(saved)
+    setMore(null)
     const last = saved.turns[saved.turns.length - 1]
     const found = saved.state.endingId ? data.endings.find((e) => e.id === saved.state.endingId) : undefined
     setEnding(found ?? null)
     const scene = data.scenes.find((s) => s.id === saved.state.sceneId)
+    /* 读到哪就显示到哪：游标之前是已经读过的原文，之后要按「接着往下读」才翻开。
+       直接把整场铺出来会让读者一进来就把后面的内容看光。 */
+    const cursor = Math.min(Math.max(0, saved.state.cursor ?? 0), scene?.passage.length ?? 0)
+    const seen = (scene?.passage ?? []).slice(0, cursor || (scene?.passage.length ?? 0))
+    /* 存档里还剩没读的段落：把「接着往下读」摆出来，别让读者以为这一场已经读完了。 */
+    const left = Math.max(0, (scene?.passage.length ?? 0) - seen.length)
+    setMore(left > 0 ? { passage: [], beats: [], npcs: [], remaining: left } : null)
     setOpening({
       title: scene?.title ?? '',
       situation: '',
@@ -494,10 +511,11 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
       sceneId: saved.state.sceneId,
       locationId: saved.state.locationId,
       actId: saved.state.actId,
-      passage: scene?.passage ?? [],
+      passage: seen,
       lines: scene?.lines ?? [],
       script: scene?.script ?? [],
       choices: last?.choices ?? [],
+      ...(last?.checkpointId ? { checkpoint: { id: last.checkpointId } as Checkpoint } : {}),
     })
   }, [])
 
@@ -585,6 +603,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     async (pick?: { avatarId?: string; talentId?: string }) => {
       setError('')
       setEnding(null)
+      setMore(null)
       try {
         const body = pick?.avatarId ? { avatarId: pick.avatarId, ...(pick.talentId ? { talentId: pick.talentId } : {}) } : {}
         const res = await postJson<{ session: SessionData; opening: Opening }>(`/api/projects/${projectId}/sessions`, body)
@@ -634,6 +653,8 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
       setBusy(true)
       setError('')
       setPendingPick(choice?.text ?? '')
+      /* 选了新方向：上一段「接着往下读」的内容就过去了，新一页从新一场读起 */
+      setMore(null)
       try {
         const res = await postJson<TurnResponse>(`/api/projects/${projectId}/sessions/${session.id}/turn`, { choiceId: id })
         setSession((prev) =>
@@ -654,10 +675,52 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     [projectId, refreshSaves, session],
   )
 
+  /**
+   * 接着往下读：把阅读游标往前推，读到下一个段内选择点为止。
+   *
+   * 这一步不消耗回合、不掷骰、不改数值——它只让长章节不必一口气读完才能做选择。
+   * 读完这一口之后，如果踩到了段内选择点，选项就会换成它自己的那几条。
+   */
+  const readMore = useCallback(async () => {
+    if (!session) return
+    setBusy(true)
+    setError('')
+    setPendingPick('接着往下读')
+    try {
+      const res = await postJson<ReadResponse>(`/api/projects/${projectId}/sessions/${session.id}/read`, {})
+      setSession((prev) => (prev ? { ...prev, state: res.state } : prev))
+      setMore((prev) => ({
+        passage: [...(prev?.passage ?? []), ...res.passage],
+        beats: [...(prev?.beats ?? []), ...res.beats],
+        npcs: [...(prev?.npcs ?? []), ...res.npcs],
+        remaining: res.remaining,
+        ...(res.checkpoint ? { checkpointId: res.checkpoint.id, checkpointAnchor: res.checkpoint.anchor } : {}),
+        /* 踩到段内选择点时，这里给的就是那几条；否则是这一场读完后的章末选项 */
+        choices: res.choices ?? [],
+      }))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+      setPendingPick('')
+    }
+  }, [projectId, session])
+
   const latest = session?.turns[session.turns.length - 1]
-  const choices = ending ? [] : latest?.choices ?? opening?.choices ?? []
+  /* 选项跟着「读到哪里」走：刚读完一口、踩在段内选择点上时，给的是那几点位的选项；
+     否则就是这一回合结束后（或开场）该选的那几条。 */
+  const choices = ending ? [] : more?.choices?.length ? more.choices : latest?.choices ?? opening?.choices ?? []
   const sceneId = session?.state.sceneId ?? opening?.sceneId ?? ''
   const scene = blueprint?.scenes.find((s) => s.id === sceneId) ?? null
+  /** 这一场还没读完：读完这一屏还能「接着往下读」，选项要等读到章末（或段内选择点）才给。 */
+  /* 开场若停在段内选择点上，说明这一场还有段落没读——先把「接着往下读」摆出来。 */
+  const openingLeft = !latest && (opening?.remaining ?? 0) > 0
+  const liveMore = more ?? (openingLeft ? { passage: [], beats: [], npcs: [], remaining: opening?.remaining ?? 0 } : null)
+  /* 踩到段内选择点时「还有段落没读」也照样先停下来选——选择点是分岔，不是翻页。 */
+  const moreLeft = Boolean(liveMore && liveMore.remaining > 0 && !more?.checkpointId)
+  const atCheckpoint = Boolean(more?.checkpointId ?? opening?.checkpoint?.id)
+  /** 停在正文的哪一句上：锚点逐字取自原文，直接摆给玩家看。 */
+  const checkpointAnchor = more?.checkpointAnchor ?? opening?.checkpoint?.anchor ?? ''
   /* 这一页相对原文改了什么。没有变体命中时永远是空数组——
      空数组的意思是：屏幕上每一个字都是原文，一个字都没动过。 */
   const shownVariants = latest?.variantEdits ?? []
@@ -689,16 +752,17 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
      切页不是按字数估的——先把整场分镜渲染到一个隐藏的量尺里，量出每一句实际占多高，
      再按阅读区的真实高度往下装。这样短句子、长台词、空行都不会把一屏弄成半屏空。 */
   const liveBeats = useMemo<Beat[]>(() => {
-    if (latest) return beatsOf(latest)
+    const tail = more?.beats ?? []
+    if (latest) return tail.length ? [...beatsOf(latest), ...tail] : beatsOf(latest)
     const script = opening?.script
-    if (script?.length) return script
-    return beatsOf({ passage: opening?.passage ?? [] })
-  }, [latest, opening])
+    if (script?.length) return tail.length ? [...script, ...tail] : script
+    return beatsOf({ passage: [...(opening?.passage ?? []), ...(more?.passage ?? [])] })
+  }, [latest, opening, more])
 
   /* 正文原件：分镜只负责标注，真正打印出来的必须是这串原文 */
   const livePassage = useMemo<string[]>(
-    () => latest?.passage ?? opening?.passage ?? [],
-    [latest, opening],
+    () => [...(latest?.passage ?? opening?.passage ?? []), ...(more?.passage ?? [])],
+    [latest, opening, more],
   )
   /* 分栏翻页：整场正文放进一个 CSS 多栏容器，栏宽正好等于阅读区宽度、栏高等于一屏高度，
      浏览器自己把文字排进去，一栏就是一屏。这样不靠字数和行高估算，
@@ -757,7 +821,10 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
   }, [pages, liveBeats, loading])
 
   const onChoicePage = pageIdx >= pageCount - 1
-  const curLines = latest ? latest.npcs : opening?.lines ?? []
+  const curLines = useMemo<NpcLine[]>(
+    () => [...(latest ? latest.npcs : opening?.lines ?? []), ...(more?.npcs ?? [])],
+    [latest, opening, more],
+  )
 
   /** 翻到第 idx 屏：滚到那一页，并且把「现在读到哪」记下来。
    *
@@ -854,7 +921,9 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     [],
   )
 
-  /* 换了一回合就回到第一屏——新的一屏从这一场的开头读起。 */
+  /* 换了一回合就回到第一屏——新的一屏从这一场的开头读起。
+     「接着往下读」不算新回合，但新读到的段落追加在后面，同样该从新内容的第一屏接着读，
+     否则读者会被弹回一屏早就读过的页面。more 变长时回到「刚追加的第一屏」。 */
   useEffect(() => {
     if (animRef.current) {
       cancelAnimationFrame(animRef.current.raf)
@@ -1148,7 +1217,7 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                     </p>
                   ) : null}
                   <Script beats={liveBeats} passage={livePassage} you={youId} />
-                  <NpcLines lines={curLines} paras={latest?.passage ?? opening?.passage ?? []} />
+                  <NpcLines lines={curLines} paras={livePassage} />
                 </div>
 
                 <div className="flow-col choice-col">
@@ -1160,6 +1229,25 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                   ) : null}
                   {ending ? (
                     <EndingCard ending={ending} />
+                  ) : moreLeft ? (
+                    /* 这一场还没读完：长章节不必一口气读完才做选择。
+                       读只推进游标，不消耗回合、不掷骰、不改数值。 */
+                    <div className="choice-sheet read-sheet">
+                      <div className="composer-head">
+                        <span className="sheet-title">{busy ? pendingPick : '这一页读到这里'}</span>
+                        <span className="muted small">{busy ? '正在翻页…' : `本场还剩 ${liveMore?.remaining ?? 0} 段`}</span>
+                      </div>
+                      {busy ? (
+                        <span className="row-inline">
+                          <Spinner /> <span className="muted">往下翻…</span>
+                        </span>
+                      ) : (
+                        <button type="button" className="btn primary read-next" onClick={() => void readMore()}>
+                          接着往下读 →
+                        </button>
+                      )}
+                      <p className="muted small choice-foot">读到这一场该作决定的地方，才会给你选项。</p>
+                    </div>
                   ) : (
                     <div className="choice-sheet">
                       {scene?.objective ? (
@@ -1169,11 +1257,21 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
                         </div>
                       ) : null}
                       <div className="composer-head">
-                        <span className="sheet-title">{busy ? pendingPick : '这一场读完了'}</span>
+                        <span className="sheet-title">
+                          {busy ? pendingPick : atCheckpoint ? '原文读到这一句，路分开了' : '这一场读完了'}
+                        </span>
                         <span className="muted small">
                           {busy ? '正在写下一页…' : `选一个方向（数字键 1-${Math.min(9, choices.length)}）`}
                         </span>
                       </div>
+                      {/* 停在哪儿要说清楚：锚点就是正文里让你停下来的那一句，
+                          逐字来自小说原文，编译期已经核对过它真的在这一场里。 */}
+                      {atCheckpoint && checkpointAnchor ? (
+                        <p className="cp-anchor-line">
+                          <span className="cp-label">停在这一句</span>
+                          {checkpointAnchor}
+                        </p>
+                      ) : null}
                       {busy ? (
                         <span className="row-inline">
                           <Spinner /> <span className="muted">翻到下一页…</span>

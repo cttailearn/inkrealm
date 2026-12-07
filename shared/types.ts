@@ -54,6 +54,8 @@ export interface ProjectMeta {
    * 长篇可以先编前 N 章，之后再「续编」把后面的章节接上去。
    */
   coverage?: ChapterCoverage
+  /** 这一版是用什么配方编出来的（模型、参数、提示词快照）。改配方就该重编。 */
+  recipe?: CompileRecipe
   error?: string
 }
 
@@ -113,6 +115,13 @@ export interface Character {
   arc: { start: string; turn: string; end: string }
   stats: Record<string, number>
   hue: number
+  /**
+   * 这个人在第几章第一次出场（1 基）。
+   *
+   * 长篇靠它做「滚动名册」：编到第 30 章时只把 firstChapter <= 30 的人交给关卡设计师，
+   * 否则后面才登场的人会提前出现在前面的场景里——那是剧透，也是不忠于原文。
+   */
+  firstChapter?: number
 }
 
 /**
@@ -174,6 +183,8 @@ export interface GameLocation {
   connections: string[]
   danger: number
   tags: string[]
+  /** 这个地点在第几章第一次出现（1 基）；同 Character.firstChapter 的用途 */
+  firstChapter?: number
 }
 
 export type ItemKind = 'weapon' | 'relic' | 'token' | 'tool' | 'lore'
@@ -264,6 +275,9 @@ export interface BranchRequirement {
   talent?: string
 }
 
+/** 这条分支是谁写的。用来在编辑器里区分「模型给的」和「你自己改的」，也用来重跑某一步时只替换自己那部分。 */
+export type BranchOrigin = 'levelwright' | 'threadweaver' | 'branchsmith' | 'author'
+
 /**
  * 一个选项。编译期就把 to 全部定好——游玩时不生成任何新场景，也不调用模型。
  */
@@ -280,6 +294,15 @@ export interface Branch {
   /** 这个选项复现了原典里的第几件事（mustEvents 下标） */
   covers?: number[]
   hint?: string
+  /** 谁写的这条分支（老数据没有这个字段，按 levelwright 看待） */
+  by?: BranchOrigin
+  /**
+   * 依据：这条分支为什么成立。
+   *
+   * 一句原文摘句，或一句「因为第 12 章里他确实这么做了」。作者改分支时能看见它在替谁说话，
+   * 校验也能据此判断「这条路是不是编出来的」。
+   */
+  evidence?: string
 }
 
 export interface SourceRef {
@@ -288,6 +311,28 @@ export interface SourceRef {
   chapterTo?: number
   title: string
   excerpt: string
+}
+
+/**
+ * 段内选择点：读到正文里的某个位置时停下来，让玩家选一次。
+ *
+ * 一场戏过去是「读完一整章 → 在章末选」，两千多字才轮到你一次。
+ * 有了它，选择可以落在真正要紧的那一句之后——而且**不新增任何文字**：
+ * 锚点必须逐字取自本场正文，选项的后果只走已有的机制（属性、时钟、印记、跳转）。
+ *
+ * 选项的目标语义：
+ * - `to` 等于本场 id：读完这一场再选（等于「继续读」）
+ * - `to` 是别的场景：现在就跳过去（后面的段落标记为跳过，不改原文）
+ */
+export interface Checkpoint {
+  id: string
+  /** 逐字取自本场正文的锚点（12–40 字）；编译期会校验它真的存在 */
+  anchor: string
+  /** 锚点所在段落的序号（0 基，编译期算好） */
+  para: number
+  /** 停下来时给玩家的一句提示，可留空 */
+  prompt?: string
+  branches: Branch[]
 }
 
 export interface Scene {
@@ -321,6 +366,8 @@ export interface Scene {
   script: Beat[]
   /** AVG 选项（编译期全部定好目标） */
   branches: Branch[]
+  /** 段内选择点（可为空：没有就退化成「读完再选」） */
+  checkpoints?: Checkpoint[]
 }
 
 export interface Act {
@@ -368,6 +415,13 @@ export interface Beat {
   from?: string
   /** added 的一句话理由：为什么这里需要补这一句 */
   why?: string
+  /**
+   * 说话人是谁定的。
+   *
+   * script = 拆句时的规则认出来的；voicemaster = 台词归因师看上下文补的；
+   * author = 人在编辑器里改的。归因只标注、不改字，所以要能一眼看出这行是谁标的。
+   */
+  by?: 'script' | 'voicemaster' | 'author'
 }
 
 /**
@@ -385,6 +439,132 @@ export interface Omission {
   status: 'pending' | 'approved' | 'rejected'
   by: AgentKey
   at: number
+}
+
+/** 「分支设计师」提议的一条分支——等作者点头，不自动落库。 */
+export interface BranchProposal {
+  id: string
+  sceneId: string
+  branch: Branch
+  /** 提议的理由 */
+  note?: string
+  /** 依据：原文摘句或一句理由 */
+  evidence?: string
+  status: 'pending' | 'accepted' | 'rejected'
+  at: number
+}
+
+/* ─────────────────────── 结构体检：规则算出来的，不是模型说的 ─────────────────────── */
+
+export type AuditSeverity = 'error' | 'warn' | 'info'
+
+export type AuditCode =
+  /** 分支指向不存在的场景 */
+  | 'dangling-branch'
+  /** 场景没有任何出口 */
+  | 'dead-end'
+  /** 场景没有原典分支 */
+  | 'no-canon'
+  /** 场景有两条以上原典分支 */
+  | 'multi-canon'
+  /** 原典链断了：原典分支没指向下一场 */
+  | 'canon-broken'
+  /** 隐秘分支没有条件（那它就不隐秘） */
+  | 'secret-no-gate'
+  /** 条件引用了不存在的主角 / 能力 / 属性 */
+  | 'unknown-requires'
+  /** 检定用了系统里没有的属性 */
+  | 'check-stat-unknown'
+  /** 场景没有正文 */
+  | 'empty-passage'
+  /** 从开局走不到这一场 */
+  | 'unreachable-scene'
+  /** 分支没有依据（看不出它替谁说话） */
+  | 'no-evidence'
+  /** 分支指向自己（段内选择点除外） */
+  | 'self-loop'
+  /** 段内选择点的锚点不在正文里 */
+  | 'checkpoint-anchor'
+  /** 段内选择点的分支不合法 */
+  | 'checkpoint-branch'
+  /** 开局场景不存在 */
+  | 'opening-missing'
+  /** 幕里没有场景，或场景不属于任何一幕 */
+  | 'act-orphan'
+
+export interface AuditIssue {
+  code: AuditCode
+  severity: AuditSeverity
+  /** 一句话说清问题 */
+  message: string
+  /** 怎么改 */
+  fix?: string
+  sceneId?: string
+  branchId?: string
+  checkpointId?: string
+  actId?: string
+}
+
+export interface AuditReport {
+  issues: AuditIssue[]
+  /** 体检的时间 */
+  at: number
+  /** 规则版本：规则一改，旧报告作废 */
+  rules: number
+}
+
+/**
+ * 卷宗官按卷留下的账本。
+ *
+ * 长篇里每一卷是分开编的；没有账本，后一卷不知道前一卷结束时谁还在场、
+ * 哪几条线头没收——于是人物凭空出现、伏笔凭空消失。账本就是接缝处的那份交接单。
+ */
+export interface VolumeLedger {
+  from: number
+  to: number
+  /** 这一卷发生了什么（≤300 字） */
+  summary: string
+  /** 这一卷结束时在场的人物 id */
+  present: string[]
+  /** 离场、此后不再出现的人物 id */
+  departed: string[]
+  /** 还没收的线头 */
+  open: string[]
+  /** 已经收掉的线头 */
+  closed: string[]
+}
+
+/** 一步是用什么跑的：重跑某一步之后，能一眼看出前后差异。 */
+export interface StepStamp {
+  at: number
+  agent: string
+  provider: string
+  model: string
+  temperature: number
+  /** 提示词指纹（改过提示词就变了） */
+  prompt: string
+}
+
+/**
+ * 一次编译的配方：模型 + 参数 + 提示词指纹。
+ *
+ * 断点续跑只在配方一致时才复用中间结果——否则「换了个模型接着跑」会得到
+ * 半旧半新的一本书，而且没有任何地方告诉你。
+ */
+export interface CompileRecipe {
+  /** 结构版本：编译算法一改，旧断点一律作废 */
+  version: number
+  provider: string
+  model: string
+  temperature: number
+  maxTokens: number
+  chaptersPerBatch: number
+  scenesPerBatch: number
+  levelConcurrency: number
+  /** 角色 → 提示词指纹 */
+  prompts: Record<string, string>
+  /** 角色 → 单独指定的模型（没配的不写） */
+  roleModels?: Record<string, RoleModel>
 }
 
 export interface Choice {
@@ -421,6 +601,18 @@ export interface Blueprint {
    * 走到最后一场只会「暂停」，不会判定通关，等续编之后再往下读。
    */
   coverage?: ChapterCoverage
+  /**
+   * 「分支设计师」提议的分支——**不自动落库**，要作者点头。
+   *
+   * 与 omissions 同一个道理：AI 可以提，但改关卡结构这件事必须有人负责。
+   */
+  proposals?: BranchProposal[]
+  /** 结构体检的结果（确定性规则算出来的，不是模型说的）。编辑器据此列出待办。 */
+  audit?: AuditReport
+  /** 卷宗官留下的故事账本：每一卷结束时谁在场、哪些线头没收 */
+  ledger?: VolumeLedger[]
+  /** 每一步是用什么跑的（模型 + 提示词指纹 + 时间），重跑某一步时能看出前后差异 */
+  steps?: Record<string, StepStamp>
 }
 
 /* ─────────────────────────── 编译流程 ─────────────────────────── */
@@ -479,6 +671,16 @@ export interface GameState {
    */
   avatarId?: string
   talentId?: string
+  /**
+   * 本场已经读到第几段（下一段的下标）。
+   *
+   * 有段内选择点之后，一局不再只是「一场一次选择」：读完这一段就停，
+   * 选完再往下读。cursor 记的就是这个位置——它只影响读到哪一段，
+   * 段落本身永远是原文，一个字都不变。
+   */
+  cursor: number
+  /** 正停在哪个段内选择点上（没有就为空） */
+  checkpointId?: string
 }
 
 export interface NpcLine {
@@ -546,6 +748,29 @@ export type AgentKey =
   | 'branchsmith'
   | 'threadweaver'
   | 'arbiter'
+  /** 卷宗官：按卷滚动名册 + 写故事账本（谁在场、哪些线头没收） */
+  | 'rosterkeeper'
+  /** 台词归因师：给「谁在说话」补标，只标注不改字 */
+  | 'voicemaster'
+
+/** 全部编译期智能体：设置面板按角色分档模型时按这张表遍历。 */
+export const AGENT_KEYS: AgentKey[] = [
+  'compiler',
+  'splitter',
+  'worldsmith',
+  'castforge',
+  'cartographer',
+  'avatarmaker',
+  'levelwright',
+  'scriptor',
+  'adapter',
+  'variantor',
+  'branchsmith',
+  'threadweaver',
+  'arbiter',
+  'rosterkeeper',
+  'voicemaster',
+]
 
 /* ─────────────────────── 原文变体：谁在走，决定读到哪一版 ─────────────────────── */
 
@@ -566,6 +791,8 @@ export interface PassageVariant {
   edits: EditPair[]
   /** 为什么会有这一版，给编辑器和日志看 */
   why?: string
+  /** 谁写的这一版（重跑「原文变体」这一步时只替换 variantor 自己那部分） */
+  by?: 'variantor' | 'author'
 }
 
 /**
@@ -620,6 +847,10 @@ export interface TurnRecord {
   variantIds?: string[]
   /** 这一版相对原始正文改了什么（逐条，便于界面标注与核对） */
   variantEdits?: EditPair[]
+  /** 这一回合是在哪个段内选择点上做的选择（没有就是章末分支） */
+  checkpointId?: string
+  /** 这一回合读到的正文段落里，从第几段开始是新读到的（之前已读过的不重复渲染） */
+  fromPara?: number
 }
 
 export interface SessionData {
@@ -776,6 +1007,21 @@ export interface Settings {
   contextWindow: number
   /** 是否支持图像输入；用户可覆盖目录里的判定 */
   vision: boolean
+  /**
+   * 按角色分档的模型。
+   *
+   * 结构关卡要的是稳、台词归因要的是快、原文校订要的是听话——
+   * 拿同一个模型跑所有角色，要么贵要么糙。没配的角色沿用上面的全局设置。
+   */
+  roleModels?: Record<string, RoleModel>
+}
+
+/** 某个角色单独指定的模型与参数；留空的字段沿用全局设置。 */
+export interface RoleModel {
+  provider?: string
+  model?: string
+  temperature?: number
+  maxTokens?: number
 }
 
 /** 设置面板里一个智能体的提示词条目 */
@@ -845,6 +1091,23 @@ export interface TurnResponse {
   record: TurnRecord
   state: GameState
   ending?: Ending
+  /** 正停在哪个段内选择点上（没有就是章末分支） */
+  checkpoint?: Checkpoint | null
+  /** 本场还剩多少段没读（0 = 读完了，可以选章末分支） */
+  remaining?: number
+}
+
+/** 「接着往下读」之后服务端返回的东西：只推进阅读游标，不消耗回合、不掷骰、不改数值。 */
+export interface ReadResponse {
+  state: GameState
+  /** 这一口气新读到的原文（已套用身份变体） */
+  passage: string[]
+  beats: Beat[]
+  npcs: NpcLine[]
+  checkpoint?: Checkpoint | null
+  /** 本场还剩多少段没读 */
+  remaining: number
+  choices: Choice[]
 }
 
 /** 开局信息 */
@@ -859,6 +1122,10 @@ export interface OpeningInfo {
   lines: NpcLine[]
   script: Beat[]
   choices: Choice[]
+  /** 正停在哪个段内选择点上（没有就是章末分支） */
+  checkpoint?: Checkpoint | null
+  /** 本场还剩多少段没读（0 = 读完了，可以选章末分支） */
+  remaining?: number
   /** 这一局你扮演的人与带着的能力 */
   actor: {
     avatarId: string
@@ -899,6 +1166,7 @@ export const STEP_LABELS: Record<string, string> = {
   avatar: '主角铸形',
   plot: '情节测绘',
   level: '关卡设计',
+  options: '逐场选项',
   passage: '原文装订',
   script: '分镜拆解',
   adapt: '原文校订',
@@ -906,6 +1174,10 @@ export const STEP_LABELS: Record<string, string> = {
   threads: '人物支线',
   validate: '因果校验',
   assemble: '蓝图装订',
+  roster: '名册与账本',
+  voice: '台词归因',
+  checkpoints: '段内选择点',
+  audit: '结构体检',
 }
 
 export const AGENT_NAMES: Record<string, string> = {
@@ -922,6 +1194,8 @@ export const AGENT_NAMES: Record<string, string> = {
   branchsmith: '分支设计师',
   threadweaver: '人物支线编织师',
   arbiter: '因果校验官',
+  rosterkeeper: '卷宗官',
+  voicemaster: '台词归因师',
 }
 
 export const BEAT_KIND_LABELS: Record<BeatKind, string> = {
@@ -956,6 +1230,8 @@ export interface BranchDraft {
   effects?: StateDelta
   failEffects?: StateDelta
   hint?: string
+  /** 依据：原文摘句或一句理由 */
+  evidence?: string
 }
 
 /** 场景本身可编辑的字段（正文 passage 不在此列——那是原文，不在这里改）。 */
@@ -973,9 +1249,9 @@ export interface EditResult {
   scene: Scene
 }
 
-/** 「让 AI 补分支」的结果：这次补了哪几条、说了什么。 */
+/** 「让 AI 补分支」的结果：这次**提议**了哪几条、说了什么（要作者点头才落库）。 */
 export interface BranchSuggestResult {
-  branches: Branch[]
+  proposals: BranchProposal[]
   note: string
 }
 

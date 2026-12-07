@@ -11,7 +11,9 @@ import type {
   Avatar,
   Blueprint,
   Branch,
+  BranchOrigin,
   Character,
+  Checkpoint,
   ClockDef,
   Ending,
   GameLocation,
@@ -21,10 +23,13 @@ import type {
   StateDelta,
   StatDef,
   Talent,
+  VolumeLedger,
   WorldCore,
   WorldRule,
 } from '../../../shared/types.ts'
 import { DEFAULT_CLOCKS, DEFAULT_STATS } from '../../../shared/types.ts'
+import type { CoerceFailure } from '../util/coerce-result.ts'
+import { coerceFail, isCoerceFailure } from '../util/coerce-result.ts'
 import { asArray, asRecord, asString } from '../util/json.ts'
 import { clamp, unique } from '../util/misc.ts'
 
@@ -54,10 +59,12 @@ export interface MetaOut {
   themes: string[]
 }
 
-export function coerceMeta(raw: Record<string, unknown>): MetaOut | null {
+export function coerceMeta(raw: Record<string, unknown>): MetaOut | CoerceFailure {
   const logline = s(raw['logline'])
   const genre = strList(raw['genre'] ?? raw['genres'], 3)
-  if (!logline && !genre.length) return null
+  if (!logline && !genre.length) {
+    return coerceFail('既没有 logline（一句故事概括）也没有 genre（题材数组）——至少要给出其中一项')
+  }
   return {
     logline: logline || '一个人想弄清一件旧事，而所有人都替他守着同一个谎言。',
     genre: genre.length ? genre : ['叙事'],
@@ -72,10 +79,15 @@ export interface WorldOut {
   glossary: GlossaryEntry[]
 }
 
-export function coerceWorld(raw: Record<string, unknown>): WorldOut | null {
+export function coerceWorld(raw: Record<string, unknown>): WorldOut | CoerceFailure {
   const src = raw['world'] && typeof raw['world'] === 'object' ? rec(raw['world']) : raw
   const name = s(src['name'])
-  if (!name) return null
+  if (!name) {
+    return coerceFail(
+      'world.name 缺失：世界叫什么名字必须给出（可以放在 world 对象里，也可以放在顶层）',
+      raw['world'] ? 'world 对象里没有 name 字段' : '输出里既没有 world 对象，顶层也没有 name',
+    )
+  }
 
   const geography = list(src['geography'])
     .map((g) => rec(g))
@@ -145,7 +157,7 @@ export function coerceWorld(raw: Record<string, unknown>): WorldOut | null {
 
 const ROLES = new Set(['player', 'ally', 'antagonist', 'neutral'])
 
-export function coerceCast(raw: Record<string, unknown>, fallbackNames: string[] = []): Character[] | null {
+export function coerceCast(raw: Record<string, unknown>, fallbackNames: string[] = []): Character[] | CoerceFailure {
   const arr = Array.isArray(raw) ? raw : list(raw['characters'])
   const seen = new Set<string>()
   const seenNames = new Set<string>()
@@ -195,10 +207,19 @@ export function coerceCast(raw: Record<string, unknown>, fallbackNames: string[]
       },
       stats,
       hue: ((Math.round(n(c['hue'], 20 + i * 47)) % 360) + 360) % 360,
+      ...(Number.isFinite(Number(c['firstChapter'])) && n(c['firstChapter'], 0) > 0
+        ? { firstChapter: Math.round(n(c['firstChapter'], 1)) }
+        : {}),
     })
   }
 
   if (!out.length) {
+    if (!fallbackNames.length) {
+      return coerceFail(
+        'characters 是空数组：至少要给出 3 个人物（姓名必填，role 用 player/ally/antagonist/neutral）',
+        Array.isArray(raw) ? '输出是一个数组，但里面没有可用的人物（每项要有 name）' : '输出里没有 characters 数组',
+      )
+    }
     for (let i = 0; i < fallbackNames.length && i < 4; i++) {
       const name = fallbackNames[i]!
       out.push({
@@ -222,10 +243,10 @@ export function coerceCast(raw: Record<string, unknown>, fallbackNames: string[]
   const players = out.filter((c) => c.role === 'player')
   if (out.length && players.length === 0) out[0]!.role = 'player'
   else if (players.length > 1) for (const extra of players.slice(1)) extra.role = 'ally'
-  return out.length ? out : null
+  return out
 }
 
-export function coerceMap(raw: Record<string, unknown>): GameLocation[] | null {
+export function coerceMap(raw: Record<string, unknown>): GameLocation[] | CoerceFailure {
   const arr = Array.isArray(raw) ? raw : list(raw['locations'])
   const seen = new Set<string>()
   const out: GameLocation[] = []
@@ -245,9 +266,17 @@ export function coerceMap(raw: Record<string, unknown>): GameLocation[] | null {
       connections: [],
       danger: clamp(Math.round(n(l['danger'], 5)), 1, 9),
       tags: strList(l['tags'], 4),
+      ...(Number.isFinite(Number(l['firstChapter'])) && n(l['firstChapter'], 0) > 0
+        ? { firstChapter: Math.round(n(l['firstChapter'], 1)) }
+        : {}),
     })
   }
-  if (!out.length) return null
+  if (!out.length) {
+    return coerceFail(
+      'locations 是空数组：至少要给出 3 个可以走的地方（每项要有 name 与 id）',
+      Array.isArray(raw) ? '输出是一个数组，但里面没有可用的地点（每项要有 name）' : '输出里没有 locations 数组',
+    )
+  }
   // 修复连接：清掉悬空 id，保证双向连通
   const ids = new Set(out.map((l) => l.id))
   const rawConns = new Map<string, string[]>()
@@ -281,6 +310,14 @@ export interface LevelOptions {
   actTitle?: string
   /** 单批最多接受几场 */
   maxScenes?: number
+  /**
+   * 大纲趟：只要结构（幕 / 场景 / 出处 / 目标），不要选项。
+   *
+   * 过去一次调用既写结构又写选项，输出预算被思维链吃穿时只能靠「少写几场」来救，
+   * 结果是书被摊成更少的场景、每场两万字。拆成两趟之后，大纲趟的输出小得多，
+   * 选项交给「逐场选项趟」（coerceSceneBranches）分批写。
+   */
+  outline?: boolean
 }
 
 export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions = {}): {
@@ -362,6 +399,11 @@ export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions 
       else if (scenes.length > 1) sc.exits.push({ to: scenes[0]!.id, label: '回到起点', condition: '无' })
     }
     sc.mustEvents = sc.mustEvents.length ? sc.mustEvents : sc.beats.slice(0, 3)
+    if (options.outline) {
+      /* 大纲趟不写选项：留给逐场选项趟 */
+      sc.branches = []
+      continue
+    }
     // 分支：编译期就把目标定死，悬空的直接丢掉，保证每一场至少有一条可走的路
     sc.branches = sc.branches
       .map((b) => ({ ...b, to: `${prefix}${b.to}` }))
@@ -373,9 +415,12 @@ export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions 
         intent: '顺着原典往下走',
         kind: 'canon' as const,
         to: e.to,
+        by: 'levelwright' as const,
+        evidence: '由这一场的出口合成：模型没给选项时，至少保证有一条路能往下走',
         covers: k < sc.mustEvents.length ? [k] : [],
       }))
     }
+    enforceCanon(sc, scenes[i + 1]?.id)
   }
 
   const rawActs = list(raw['acts'])
@@ -481,14 +526,41 @@ export function coerceLevel(raw: Record<string, unknown>, options: LevelOptions 
 
 const BRANCH_KINDS = new Set(['canon', 'side', 'secret', 'leave'])
 const CHECK_STATS = new Set(['vigor', 'will', 'insight', 'guile'])
+const BRANCH_ORIGINS = new Set(['levelwright', 'threadweaver', 'branchsmith', 'author'])
 /** 出现在「某某说」前面却不可能是名字的字（功能字、助词、副词）。 */
 const NOT_NAME_CHAR = new Set('的了着过是没有不很就都也和与在把被让给对从向将或而但么呢吧啊之乎者也其此该又再还便却只才更最太仍已曾忽不没'.split(''))
+
+/**
+ * 保证一场里恰好一条 canon。
+ *
+ * 「顺着原典往下走」必须只有一条：两条 canon 意味着玩家可以绕过原典自己换主线，
+ * 而 chainCanon 只认第一条，体检也说不清哪条才是主线。
+ * 规则：优先保留「指向下一场」的那条；没有就保留第一条 canon；一条都没有就把第一条提为 canon。
+ * 其余的降级成 side（secret / leave 不动——它们本来就不是主线）。
+ */
+export function enforceCanon(scene: Scene, nextId?: string): void {
+  const list = scene.branches
+  if (!list.length) return
+  const canons = list.filter((b) => b.kind === 'canon')
+  const keep =
+    canons.find((b) => nextId && b.to === nextId) ??
+    (nextId ? list.find((b) => b.to === nextId && b.kind !== 'leave') : undefined) ??
+    canons[0] ??
+    list.find((b) => b.kind !== 'leave') ??
+    list[0]!
+  for (const b of list) {
+    if (b === keep) b.kind = 'canon'
+    else if (b.kind === 'canon') b.kind = 'side'
+  }
+}
 
 export function coerceBranch(raw: unknown, index: number): Branch | null {
   const b = rec(raw)
   const text = s(b['text']).slice(0, 60)
   if (!text) return null
-  const kind = BRANCH_KINDS.has(s(b['kind'])) ? (s(b['kind']) as Branch['kind']) : 'canon'
+  /* 模型漏写 kind 时不能默认 canon：默认成主线正是「一场两条 canon」的来源。
+     真正的 canon 由 enforceCanon 决定。 */
+  const kind = BRANCH_KINDS.has(s(b['kind'])) ? (s(b['kind']) as Branch['kind']) : 'side'
   const toRaw = b['to']
   const req = rec(b['requires'])
   const reqStat = s(req['stat'])
@@ -506,12 +578,15 @@ export function coerceBranch(raw: unknown, index: number): Branch | null {
   // 游玩期不生成场景：没有目标的选项等于死路，直接丢掉
   const to = typeof toRaw === 'string' ? toRaw.trim().slice(0, 40) : ''
   if (!to) return null
+  const by = BRANCH_ORIGINS.has(s(b['by'])) ? (s(b['by']) as BranchOrigin) : 'levelwright'
   return {
     id: s(b['id']).slice(0, 40) || `br_${index + 1}`,
     text,
     intent: s(b['intent']).slice(0, 80) || '推进',
     kind,
     to,
+    by,
+    ...(s(b['evidence']) ? { evidence: s(b['evidence']).slice(0, 160) } : {}),
     ...(Object.keys(requirements).length ? { requires: requirements } : {}),
     ...(checkStat
       ? { check: { stat: CHECK_STATS.has(checkStat) ? checkStat : 'insight', dc: clamp(Math.round(n(check['dc'], 12)), 6, 20) } }
@@ -555,6 +630,223 @@ export function coerceIssues(raw: Record<string, unknown>): Issue[] {
     }))
     .filter((x) => x.message)
     .slice(0, 8)
+}
+
+/* ─────────────────────────── 逐场选项趟 ─────────────────────────── */
+
+export interface SceneBranchContext {
+  /** 这一场的 id（选项 id 用它做前缀） */
+  sceneId: string
+  /** 合法目标：别的场景 id + 本场 id（「读完这一场再选」用） */
+  targets: string[]
+  /** 顺着原典该去哪一场（用来定 canon） */
+  nextId?: string
+  /** 这一场已经有的选项文字（避免重复生成） */
+  existingText?: string[]
+}
+
+/**
+ * 逐场选项趟：给一场写 2-5 条选项。
+ *
+ * 与 coerceLevel 的区别：这里只管一场，目标集合是显式给的，
+ * 所以模型写不出悬空目标；canon 由 enforceCanon 收口，保证恰好一条。
+ */
+export function coerceSceneBranches(raw: Record<string, unknown>, ctx: SceneBranchContext): Branch[] | CoerceFailure {
+  const arr = Array.isArray(raw) ? raw : list(raw['branches'])
+  const targets = new Set(ctx.targets)
+  const taken = new Set((ctx.existingText ?? []).map((x) => x.replace(/\s+/g, '')))
+  const out: Branch[] = []
+  const dropped: string[] = []
+  for (let i = 0; i < arr.length && out.length < 5; i++) {
+    const b = coerceBranch(arr[i], out.length)
+    if (!b) continue
+    if (!targets.has(b.to)) {
+      dropped.push(`「${b.text}」指向 ${b.to}，不在可选目标里`)
+      continue
+    }
+    const key = b.text.replace(/\s+/g, '')
+    if (taken.has(key)) continue
+    taken.add(key)
+    b.id = `br_${ctx.sceneId}_${out.length + 1}`
+    out.push(b)
+  }
+  if (!out.length) {
+    return coerceFail(
+      `branches 里没有一条能用：每条都要有 text 和 to，to 必须是这些场景 id 之一：${ctx.targets.join(' / ')}`,
+      ...dropped.slice(0, 3),
+    )
+  }
+  const holder: Scene = { id: ctx.sceneId, branches: out } as Scene
+  enforceCanon(holder, ctx.nextId)
+  return out
+}
+
+/* ─────────────────────────── 卷宗官：滚动名册与账本 ─────────────────────────── */
+export interface RosterContext {
+  /** 已经在册的人名与地名（用来去重） */
+  knownNames: string[]
+  knownPlaces: string[]
+  /** 这一卷的章节范围 */
+  from: number
+  to: number
+  /** 已有地点 id（避免新地点 id 撞车） */
+  usedLocationIds: string[]
+}
+
+export interface RosterOut {
+  characters: Character[]
+  locations: GameLocation[]
+  ledger: VolumeLedger
+}
+
+/**
+ * 卷宗官：读完一卷，把「这一卷才出场的人 / 地方」补进名册，并写一句账本。
+ *
+ * 世界与人物最初是抽 6% 的章节定的，却要覆盖全书——后半本新出场的人
+ * 在选项里就没有身份。这里按卷滚动补齐，且**绝不产生第二个 player**：
+ * 新人只能是 ally / antagonist / neutral。
+ */
+export function coerceRoster(raw: Record<string, unknown>, ctx: RosterContext): RosterOut | CoerceFailure {
+  const known = new Set(ctx.knownNames.map((x) => x.replace(/\s+/g, '')))
+  const knownPlaces = new Set(ctx.knownPlaces.map((x) => x.replace(/\s+/g, '')))
+  const usedIds = new Set(ctx.usedLocationIds)
+
+  const rawCast = list(raw['characters'])
+  /* 这一卷可能一个人都没新出场——那不是错误，账本照样要写。
+     coerceCast 面对空表会失败，所以这里先挡一道。 */
+  const castOut = rawCast.length ? coerceCast({ characters: rawCast }, []) : []
+  const cast: Character[] = isCoerceFailure(castOut) ? [] : castOut
+  /* 首次出场章：模型给了就用，没给就按「这一卷的开头」算 */
+  const firstOf = new Map<string, number>()
+  for (const item of rawCast) {
+    const r = rec(item)
+    const name = s(r['name']).replace(/\s+/g, '')
+    const ch = Math.round(n(r['firstChapter'], ctx.from))
+    if (name && ch > 0) firstOf.set(name, ch)
+  }
+  const characters: Character[] = []
+  const seenNames = new Set<string>()
+  for (const c of cast) {
+    const key = c.name.replace(/\s+/g, '')
+    if (known.has(key) || seenNames.has(key)) continue
+    seenNames.add(key)
+    c.role = c.role === 'player' ? 'ally' : c.role
+    c.firstChapter = clamp(firstOf.get(key) ?? ctx.from, 1, 99999)
+    characters.push(c)
+    if (characters.length >= 6) break
+  }
+
+  const places = coerceMap({ locations: list(raw['locations']) })
+  const locations: GameLocation[] = []
+  if (!isCoerceFailure(places)) {
+    for (const l of places) {
+      const key = l.name.replace(/\s+/g, '')
+      if (knownPlaces.has(key)) continue
+      knownPlaces.add(key)
+      let id = l.id
+      let suffix = 2
+      while (usedIds.has(id)) {
+        id = `${l.id}_${suffix}`
+        suffix += 1
+      }
+      usedIds.add(id)
+      locations.push({ ...l, id, firstChapter: clamp(Math.round(n(l.firstChapter, ctx.from)), 1, 99999) })
+      if (locations.length >= 5) break
+    }
+  }
+
+  const ledgerRaw = rec(raw['ledger'])
+  const ledger: VolumeLedger = {
+    from: ctx.from,
+    to: ctx.to,
+    summary: s(ledgerRaw['summary']).slice(0, 240) || `第 ${ctx.from}–${ctx.to} 章`,
+    present: strList(ledgerRaw['present'], 8),
+    departed: strList(ledgerRaw['departed'], 8),
+    open: strList(ledgerRaw['open'], 6),
+    closed: strList(ledgerRaw['closed'], 6),
+  }
+  if (!characters.length && !locations.length && !s(ledgerRaw['summary'])) {
+    return coerceFail(
+      '这一卷既没有新出场的人物/地点，也没有账本摘要——至少要给出 ledger.summary（这一卷发生了什么）',
+    )
+  }
+  return { characters, locations, ledger }
+}
+
+/* ─────────────────────────── 段内选择点 ─────────────────────────── */
+
+export interface CheckpointContext {
+  scene: Scene
+  /** 合法目标：别的场景 id + 本场 id */
+  targets: string[]
+  /** 顺着原典该去哪一场 */
+  nextId?: string
+}
+
+/**
+ * 段内选择点：读到某一句就能选，不必等整章读完。
+ *
+ * 锚点必须逐字取自本场正文（12-40 字），系统据此算出它落在第几段——
+ * 锚点对不上就丢掉这个选择点，绝不凭空插一个位置。
+ * 选择点里的 `to` 指向本场 = 「读完这一场再选」；指向别的场景 = 现在就跳过去。
+ */
+export function coerceCheckpoints(raw: Record<string, unknown>, ctx: CheckpointContext): Checkpoint[] | CoerceFailure {
+  const arr = Array.isArray(raw) ? raw : list(raw['checkpoints'])
+  const targets = new Set(ctx.targets)
+  const text = ctx.scene.passage
+  const out: Checkpoint[] = []
+  const dropped: string[] = []
+  const seenAnchors = new Set<string>()
+
+  for (let i = 0; i < arr.length && out.length < 3; i++) {
+    const cp = rec(arr[i])
+    const anchor = s(cp['anchor']).slice(0, 40)
+    if (anchor.length < 12) {
+      dropped.push(`第 ${i + 1} 个选择点的 anchor 只有 ${anchor.length} 字，至少要 12 字`)
+      continue
+    }
+    const para = text.findIndex((p) => p.includes(anchor))
+    if (para < 0) {
+      dropped.push(`anchor「${anchor.slice(0, 16)}…」在这一场的正文里逐字找不到`)
+      continue
+    }
+    if (seenAnchors.has(anchor)) continue
+    seenAnchors.add(anchor)
+
+    const branches: Branch[] = []
+    const taken = new Set<string>()
+    for (let k = 0; k < list(cp['branches']).length && branches.length < 4; k++) {
+      const b = coerceBranch(list(cp['branches'])[k], branches.length)
+      if (!b) continue
+      if (!targets.has(b.to)) {
+        dropped.push(`「${b.text}」指向 ${b.to}，不在可选目标里`)
+        continue
+      }
+      const key = b.text.replace(/\s+/g, '')
+      if (taken.has(key)) continue
+      taken.add(key)
+      b.id = `cp_${ctx.scene.id}_${out.length + 1}_${branches.length + 1}`
+      branches.push(b)
+    }
+    if (!branches.length) continue
+    const holder: Scene = { id: ctx.scene.id, branches } as Scene
+    enforceCanon(holder, ctx.nextId)
+    out.push({
+      id: `cp_${ctx.scene.id}_${out.length + 1}`,
+      anchor,
+      para,
+      ...(s(cp['prompt']) ? { prompt: s(cp['prompt']).slice(0, 80) } : {}),
+      branches,
+    })
+  }
+
+  if (!out.length) {
+    return coerceFail(
+      'checkpoints 里没有一条能用：每条都要有 anchor（逐字取自本场正文的 12-40 字）与 branches（至少一条带 to 的选项）',
+      ...dropped.slice(0, 3),
+    )
+  }
+  return out.sort((a, b) => a.para - b.para)
 }
 
 /* ─────────────────────────── 运行时 ─────────────────────────── */

@@ -17,18 +17,20 @@ import type {
   Branch,
   Character,
   CompileEvent,
+  CompileLogEntry,
   GameLocation,
   ProjectMeta,
   Scene,
   Settings,
+  StepStamp,
   WorldBible,
   WorldCore,
   ChapterCoverage,
 } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
-import { STEP_LABELS } from '../../../shared/types.ts'
+import { AGENT_NAMES, STEP_LABELS } from '../../../shared/types.ts'
 import { DEFAULT_CLOCKS, DEFAULT_STATS } from '../../../shared/types.ts'
-import { makeBackend } from '../llm/backend.ts'
+import { backendForRole, makeBackend } from '../llm/backend.ts'
 import { analyzeNovel, type Analysis } from '../llm/local/analyze.ts'
 import { askJson, askJsonShrink, pMap } from '../agents/role.ts'
 import { agentSystem } from '../agents/prompts-store.ts'
@@ -38,21 +40,28 @@ import { adaptPassages } from './adapt.ts'
 import { designVariants } from './variant-design.ts'
 import { addOmissions, attachScripts } from './beats.ts'
 import { makeRunner, type Runner, type StepDef } from './runner.ts'
-import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
+import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, staleRecipeCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
+import { buildRecipe, recipeDiff, recipeKey as recipeKeyOf, RECIPE_VERSION } from './recipe.ts'
 import {
   coerceAvatars,
   coerceCast,
+  coerceCheckpoints,
   coerceIssues,
   coerceLevel,
   coerceMap,
   coerceMeta,
+  coerceRoster,
+  coerceSceneBranches,
   coerceThreads,
   coerceWorld,
   type Issue,
   type MetaOut,
+  type RosterOut,
   type ThreadResult,
   type WorldOut,
 } from './coerce.ts'
+import { attributeVoices, voiceCoverage } from './voice.ts'
+import { auditBlueprint } from './audit.ts'
 import {
   readBible,
   readBlueprint,
@@ -72,26 +81,34 @@ export const STEPS: StepDef[] = [
   { id: 'cast', agent: 'castforge', desc: '角色、秘密、关系、弧光' },
   { id: 'avatar', agent: 'avatarmaker', desc: '挑出可以扮演的人，各铸几项能力' },
   { id: 'plot', agent: 'cartographer', desc: '可通行地图与危险度' },
-  { id: 'level', agent: 'levelwright', desc: '三幕、场景、选项、结局' },
+  { id: 'level', agent: 'levelwright', desc: '分幕、场景、原文出处（只定结构）' },
+  { id: 'options', agent: 'levelwright', desc: '逐场写选项，每条都要有依据' },
   { id: 'passage', agent: 'levelwright', desc: '把原文段落原样装进每一场' },
+  { id: 'roster', agent: 'rosterkeeper', desc: '按卷补齐名册，写下这一卷的账本' },
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把原文拆成旁白与台词' },
+  { id: 'voice', agent: 'voicemaster', desc: '补上每句台词是谁说的' },
+  { id: 'checkpoints', agent: 'levelwright', desc: '在正文里挑出可以中途停下的地方' },
   { id: 'threads', agent: 'threadweaver', desc: '给每个主角织出专属的路' },
   { id: 'variant', agent: 'variantor', desc: '换个身份走进去，这一页读出什么差别' },
-  { id: 'validate', agent: 'arbiter', desc: '查找死路与断裂' },
+  { id: 'audit', agent: 'arbiter', desc: '结构体检：死路、悬空、无依据的选项' },
   { id: 'assemble', agent: 'compiler', desc: '装订成册并落盘' },
 ]
 
 /** 续编步骤：只跑「新章节 → 新场景 → 新原文 → 分镜 → 校验 → 装订」。 */
 export const EXTEND_STEPS: StepDef[] = [
   { id: 'chapters', agent: 'splitter', desc: '切开新的章节' },
-  { id: 'level', agent: 'levelwright', desc: '给新章节写场景与选项' },
+  { id: 'level', agent: 'levelwright', desc: '给新章节写场景（只定结构）' },
+  { id: 'options', agent: 'levelwright', desc: '给新场景逐场写选项' },
   { id: 'passage', agent: 'levelwright', desc: '把新章节的原文装进新场景' },
+  { id: 'roster', agent: 'rosterkeeper', desc: '把新出场的人补进名册' },
   { id: 'adapt', agent: 'adapter', desc: '按你的要求就地改原文' },
   { id: 'script', agent: 'scriptor', desc: '把新原文拆成旁白与台词' },
+  { id: 'voice', agent: 'voicemaster', desc: '补上新台词的说话人' },
+  { id: 'checkpoints', agent: 'levelwright', desc: '在新正文里挑出可以停下的地方' },
   { id: 'threads', agent: 'threadweaver', desc: '给新章节织专属支线' },
   { id: 'variant', agent: 'variantor', desc: '给新场景编排原文变体' },
-  { id: 'validate', agent: 'arbiter', desc: '检查新旧接缝' },
+  { id: 'audit', agent: 'arbiter', desc: '检查新旧接缝' },
   { id: 'assemble', agent: 'compiler', desc: '接上前文并落盘' },
 ]
 
@@ -440,10 +457,11 @@ async function planLevel(options: {
         backend,
         agent: 'levelwright',
         system: agentSystem('levelwright'),
-        /* 输出预算不够时，主动把这一卷的场次与选项数量减半——宁少写几场，
-           也不要写到一半被砍断。章节内容本身一字不少，只是摊到更少的场景里。 */
+        /* 这一趟只写结构：模型的输出小得多，不会写一半被思维链吃穿。
+           选项留给 options 步骤逐场写。 */
         build: (scale) => JSON.stringify({
           task: 'level',
+          outline: true,
           title: options.title,
           author: options.author,
           batch: {
@@ -452,10 +470,10 @@ async function planLevel(options: {
             chapterFrom: absoluteFrom,
             chapterTo: absoluteTo,
             sceneCount: Math.max(2, Math.round(sceneHint * scale)),
-            note: '只写这一批章节里的场景；sourceRef.chapter 用全书绝对章号',
+            note: '只写这一批章节里的场景结构；sourceRef.chapter 用全书绝对章号；branches 留空',
             ...(scale < 1
               ? {
-                  brevity: `输出预算紧张：只写 ${Math.max(2, Math.round(sceneHint * scale))} 场，每场 3 条选项即可，summary/objective 各不超过 30 字。`,
+                  brevity: `输出预算紧张：只写 ${Math.max(2, Math.round(sceneHint * scale))} 场，summary/objective 各不超过 30 字。`,
                 }
               : {}),
           },
@@ -473,6 +491,7 @@ async function planLevel(options: {
             actId: `${idBase}act_${absoluteFrom}`,
             actTitle: `第 ${absoluteFrom}–${absoluteTo} 章`,
             maxScenes: sceneHint + 3,
+            outline: true,
           }) as LevelOut | null,
         ...(signal ? { signal } : {}),
         onShrink: (_s, why) =>
@@ -515,6 +534,176 @@ async function planLevel(options: {
   return mergeBatches(parts)
 }
 
+/* ─────────────────────────────── 逐场选项趟 ─────────────────────────────── */
+
+/**
+ * 逐场写选项。
+ *
+ * 为什么单独一趟：一次调用既写结构又写选项时，输出预算被思维链吃穿，模型只能靠
+ * 「少写几场」自救——结果整本书被摊成更少的场景。拆开之后，大纲趟的输出小得多，
+ * 选项可以一场一场慢慢写，每场还能拿到「可以从这一场去哪几场」的显式清单，
+ * 所以模型写不出悬空目标。
+ *
+ * 三件事在代码里收口，不指望模型：
+ * 1. 每条 to 必须落在 targets 里（本场 + 所有其它场景）；
+ * 2. 恰好一条 canon（`enforceCanon`）；
+ * 3. 一条都写不出来就用出口合成，绝不留死路。
+ */
+async function planOptions(options: {
+  blueprint: Blueprint
+  /** 地点表：选项文案要说出「往哪儿去」，得有人名地名的依据 */
+  locations: GameLocation[]
+  characters: Character[]
+  backend: Backend
+  runner: Runner
+  signal?: AbortSignal
+  spend: (trace: { tokens?: number }) => void
+  concurrency: number
+  /** 只写这些场景的选项；不填就全书 */
+  sceneIds?: string[]
+}): Promise<{ scenes: number; branches: number; fallback: number }> {
+  const { blueprint, characters, backend, runner, locations } = options
+  const wanted = options.sceneIds ? new Set(options.sceneIds) : null
+  const targets = blueprint.scenes.map((s) => s.id)
+  const order = blueprint.acts.flatMap((act) => {
+    const list = blueprint.scenes.filter((s) => s.actId === act.id)
+    list.sort((a, b) => (a.sourceRef?.chapter ?? 0) - (b.sourceRef?.chapter ?? 0))
+    return list
+  })
+  const scenes = order.length === blueprint.scenes.length ? order : blueprint.scenes
+  const nextOf = new Map<string, string>()
+  scenes.forEach((s, i) => {
+    const next = scenes[i + 1]
+    if (next) nextOf.set(s.id, next.id)
+  })
+
+  const todo = scenes.filter((s) => !wanted || wanted.has(s.id))
+  const roster = characters.map((c) => ({ id: c.id, name: c.name, role: c.role, title: c.title }))
+  let written = 0
+  let fallback = 0
+
+  await pMap(
+    todo,
+    Math.max(1, Math.min(4, options.concurrency * 2)),
+    async (scene) => {
+      if (options.signal?.aborted) return
+      const nextId = nextOf.get(scene.id)
+      /* 选项文案要说出「往哪儿去」，所以目标场景的名字得一起给过去。
+         只给 id 的话，写出来的句子就成了「往去」。 */
+      const titleOf = (id?: string): string => blueprint.scenes.find((s) => s.id === id)?.title ?? ''
+      const altId = targets.find((t) => t && t !== scene.id && t !== nextId)
+      const task = {
+        task: 'sceneBranches',
+        scene: {
+          id: scene.id,
+          title: scene.title,
+          summary: scene.summary,
+          objective: scene.objective,
+          atmosphere: scene.atmosphere,
+          participants: scene.participants,
+          mustEvents: scene.mustEvents,
+          locationName: locations.find((l) => l.id === scene.locationId)?.name ?? scene.title,
+          passage: scene.passage.slice(0, 4),
+        },
+        targets,
+        ...(nextId ? { nextId, nextTitle: titleOf(nextId) } : {}),
+        ...(altId ? { alternateId: altId, alternateTitle: titleOf(altId) } : {}),
+        evidence: scene.sourceRef?.excerpt ?? '',
+        characters: roster,
+        stats: blueprint.systems.stats.map((s) => s.key),
+      }
+      try {
+        const res = await askJson({
+          backend,
+          agent: 'levelwright',
+          system: agentSystem('levelwright'),
+          user: JSON.stringify(task),
+          coerce: (v) =>
+            coerceSceneBranches(v, {
+              sceneId: scene.id,
+              targets,
+              ...(nextId ? { nextId } : {}),
+            }) as Branch[] | null,
+          retries: 1,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        options.spend(res.trace)
+        const list = res.value
+        scene.branches = list
+        written += list.length
+      } catch (err) {
+        if (options.signal?.aborted) throw err
+        /* 写不出选项不是致命错误：出口还在，合成一条就能往下走 */
+        const synth: Branch[] = scene.exits.slice(0, 3).map((e, k) => ({
+          id: `br_${scene.id}_${k + 1}`,
+          text: e.label,
+          intent: '顺着原典往下走',
+          kind: 'canon' as const,
+          to: e.to,
+          by: 'levelwright' as const,
+          evidence: '由这一场的出口合成：模型没给出可用的选项',
+        }))
+        scene.branches = synth
+        fallback += 1
+        const msg = err instanceof Error ? err.message.slice(0, 70) : '未知错误'
+        runner.log('levelwright', 'warn', `「${scene.title}」的选项没写出来（${msg}），先用出口合成 ${synth.length} 条`)
+      }
+    },
+  )
+
+  runner.log(
+    'levelwright',
+    'info',
+    `${todo.length} 场写好了选项：${written} 条${fallback ? `，其中 ${fallback} 场是用出口合成的` : ''}`,
+  )
+  return { scenes: todo.length, branches: written, fallback }
+}
+
+/* ─────────────────────── 按角色分档的模型 ─────────────────────── */
+
+/**
+ * 给全局后端挂上「这个角色该用哪个后端」。
+ *
+ * 挂在这里而不是每个 askJson 调用处：十几个智能体、几十处调用，
+ * 一处一处改既容易漏，也会让每个调用点都多一堆无关代码。
+ *
+ * 同一卷里同一个角色的模型会被反复解析，这里顺手记住上一次的结果，
+ * 免得每一步都去问一遍 provider 目录。
+ */
+function attachRoleModels(
+  backend: Backend,
+  settings: Settings,
+  log: (agent: string, level: CompileLogEntry['level'], text: string) => void,
+): void {
+  const roleModels = settings.roleModels
+  if (!roleModels || !Object.keys(roleModels).length) return
+
+  const cache = new Map<string, Promise<Backend | undefined>>()
+  const notes = new Set<string>()
+
+  backend.forRole = async (agent: string) => {
+    if (!roleModels[agent]) return undefined
+    let pending = cache.get(agent)
+    if (!pending) {
+      pending = backendForRole(agent, backend, settings).then((res) => {
+        if (res.fallbackNote && !notes.has(res.fallbackNote)) {
+          notes.add(res.fallbackNote)
+          log('compiler', 'warn', res.fallbackNote)
+        }
+        return res.backend === backend ? undefined : res.backend
+      })
+      cache.set(agent, pending)
+    }
+    return pending
+  }
+
+  /* 一次性把「哪些角色用了别的模型」说清楚：不然用户只能从账单里发现 */
+  const lines = Object.entries(roleModels)
+    .map(([agent, rm]) => `${AGENT_NAMES[agent] ?? agent}→${rm.model ?? settings.model}`)
+    .sort()
+  if (lines.length) log('compiler', 'info', `按角色分档的模型：${lines.join('，')}`)
+}
+
 /* ─────────────────────────────── 首次编译 ─────────────────────────────── */
 
 export interface CompileOptions {
@@ -531,7 +720,21 @@ export interface CompileOptions {
 
 export async function runCompile(options: CompileOptions): Promise<ProjectMeta> {
   const { meta, emit, signal } = options
-  const runner = makeRunner(STEPS, emit, options.onProgress)
+  /* 每一步跑完都把「用什么配方跑的」记下来：改了提示词或换了模型重跑某一步时，
+     编辑器里能一眼看出前后两版是谁写的。 */
+  const stamps: Record<string, StepStamp> = {}
+  const stampRecipe = buildRecipe(options.settings)
+  const runner = makeRunner(STEPS, emit, options.onProgress, (id) => {
+    const def = STEPS.find((s) => s.id === id)
+    stamps[id] = {
+      at: Date.now(),
+      agent: def?.agent ?? 'compiler',
+      provider: options.settings.provider,
+      model: options.settings.model,
+      temperature: options.settings.temperature,
+      prompt: stampRecipe.prompts[def?.agent ?? ''] ?? '',
+    }
+  })
   const { log, step, artifact } = runner
   let spentTokens = 0
   const spend = (trace: { tokens?: number }) => {
@@ -570,6 +773,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
 
   const backend = await makeBackend(options.settings)
   log('compiler', 'info', `接入模型：${backend.label}`)
+  attachRoleModels(backend, options.settings, log)
   if (backend.profile) {
     const p = backend.profile
     log(
@@ -589,10 +793,21 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     analysis: compactAnalysis(analysis),
   }
 
-  /* 断点：换书、换范围、改章节数都会让指纹变掉，旧断点自然失效 */
+  /* 断点：换书、换范围、改章节数、换模型、改提示词都会让指纹变掉，旧断点自然失效 */
   const fingerprint = fingerprintOf(raw, limit)
-  const saved = readCheckpoint(meta.id, fingerprint)
-  const cp: Checkpoint = saved ?? newCheckpoint(fingerprint, limit)
+  const recipe = buildRecipe(options.settings)
+  const recipeKey = recipeKeyOf(recipe)
+  const saved = readCheckpoint(meta.id, fingerprint, recipeKey)
+  const stale = saved ? null : staleRecipeCheckpoint(meta.id, fingerprint)
+  const cp: Checkpoint = saved ?? newCheckpoint(fingerprint, limit, recipe)
+  if (stale) {
+    const diff = stale.recipe ? recipeDiff(stale.recipe, recipe) : []
+    log(
+      'compiler',
+      'warn',
+      `这次不能接上次的断点：配方变了${diff.length ? `（${diff.join('；')}）` : ''}。换过模型或提示词，前后半本就不是同一套写法——从头编，整本才一致。`,
+    )
+  }
   const reused = checkpointSteps(saved)
   if (reused.length) {
     emit({ type: 'resume', reused, savedChars: reused.length })
@@ -605,6 +820,24 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     } catch {
       /* 断点写不进去不该让编译挂掉 */
     }
+  }
+
+  /**
+   * 后段步骤的断点：这些步骤不改结构，只是往已有结构上补东西（分镜、归因、
+   * 段内选择点、支线、变体）。重跑时直接拿上次的结果，不必再烧一遍 token。
+   *
+   * `key` 用步骤 id：同一份原文 + 同一份配方，这一步的输入就是确定的。
+   */
+  const remember = async <T,>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const cached = cp.later?.[key] as T | undefined
+    if (cached !== undefined && cached !== null) {
+      log('compiler', 'info', `复用上次的「${STEP_LABELS[key] ?? key}」结果，不再重跑这一步`)
+      return cached
+    }
+    const out = await fn()
+    cp.later = { ...(cp.later ?? {}), [key]: out }
+    saveCp()
+    return out
   }
 
   /* ── 2. 总控：定调 ── */
@@ -830,8 +1063,10 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return merged
   })
 
-  /* ── 7. 装订原文 ── */
-  const blueprint: Blueprint = {
+  /* ── 6b. 逐场选项 ──
+     大纲定完之后，一场一场写选项：每场都能拿到「可以从这一场去哪几场」的显式清单，
+     所以写不出悬空目标；canon 由代码收口，保证恰好一条。 */
+  const blueprint0: Blueprint = {
     acts: level.acts,
     scenes: level.scenes,
     endings: level.endings,
@@ -841,6 +1076,35 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     defeat: level.defeat,
     avatars,
   }
+  await step('options', 'levelwright', async () => {
+    const res = await planOptions({
+      blueprint: blueprint0,
+      locations,
+      characters,
+      backend,
+      runner,
+      ...(signal ? { signal } : {}),
+      spend,
+      concurrency: tuning.concurrency,
+    })
+    chainCanon(blueprint0)
+    log(
+      'levelwright',
+      'info',
+      `选项 ${res.branches} 条，覆盖 ${res.scenes} 场${res.fallback ? `（${res.fallback} 场用出口兜底）` : ''}`,
+    )
+    artifact(
+      'options',
+      blueprint0.scenes
+        .slice(0, 8)
+        .map((s) => `【${s.title}】${s.branches.map((b) => `${b.kind}:${b.text}`).join(' / ')}`)
+        .join('\n'),
+    )
+    return res
+  })
+
+  /* ── 7. 装订原文 ── */
+  const blueprint: Blueprint = blueprint0
   await step('passage', 'levelwright', async () => {
     const stats = attachPassages(blueprint, chapters, characters)
     log('levelwright', 'info', `把 ${stats.paragraphs} 段原文装进 ${stats.scenes} 场，抽出 ${stats.lines} 句原文对白`)
@@ -870,13 +1134,226 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return res
   })
 
-  /* ── 7c. 分镜：把原文拆成旁白与台词 ── */
+  /* ── 7c. 卷宗官：按卷补齐名册，写下这一卷的账本 ──
+     世界与人物最初只抽了全书的一小部分章节来定，却要覆盖整本书：后面才出场的人
+     在选项里就没有身份。这里按卷滚动补齐，名册跟着故事一起长。
+     放在 passage 之后：要按真实的章节范围分卷，才能知道「这一卷」是哪几章。 */
+  await step('roster', 'rosterkeeper', async () => {
+    const knownNames = characters.map((c) => c.name)
+    const knownPlaces = locations.map((l) => l.name)
+    const usedLocationIds = locations.map((l) => l.id)
+    const ledger: NonNullable<Blueprint['ledger']> = []
+    let addedChars = 0
+    let addedPlaces = 0
+    /* 分卷：按 tuning.chaptersPerBatch 切，与关卡的分批粒度一致 */
+    const size = Math.max(1, tuning.chaptersPerBatch)
+    const total = chapters.length
+    let failed = 0
+    for (let from = 0; from < total; from += size) {
+      const to = Math.min(total, from + size)
+      if (signal?.aborted) throw new Error('已取消')
+      const slice = chapters.slice(from, to)
+      try {
+        const res = await askJson<RosterOut | null>({
+          backend,
+          agent: 'rosterkeeper',
+          system: agentSystem('rosterkeeper'),
+          user: JSON.stringify({
+            task: 'roster',
+            ...base,
+            fromChapter: from + 1,
+            toChapter: to,
+            knownNames,
+            knownPlaces,
+            region: locations[0]?.region ?? '',
+            chapters: chapterPayload(slice, 1200, slice.length),
+          }),
+          coerce: (v) =>
+            coerceRoster(v, {
+              knownNames,
+              knownPlaces,
+              from: from + 1,
+              to,
+              usedLocationIds,
+            }),
+          retries: 1,
+          ...(signal ? { signal } : {}),
+        })
+        spend(res.trace)
+        const out = res.value
+        if (!out || 'details' in out) throw new Error('这一卷的名册说不出个所以然')
+        for (const c of out.characters) {
+          characters.push(c)
+          knownNames.push(c.name)
+          addedChars += 1
+        }
+        for (const l of out.locations) {
+          locations.push(l)
+          knownPlaces.push(l.name)
+          usedLocationIds.push(l.id)
+          addedPlaces += 1
+        }
+        ledger.push(out.ledger)
+        log(
+          'rosterkeeper',
+          'info',
+          `第 ${from + 1}–${to} 章：新出场 ${out.characters.length} 人 / ${out.locations.length} 地`,
+        )
+      } catch (err) {
+        if (signal?.aborted) throw err
+        failed += 1
+        const msg = err instanceof Error ? err.message.slice(0, 70) : '未知错误'
+        log('rosterkeeper', 'warn', `第 ${from + 1}–${to} 章的名册没读出来（${msg}），这一卷先用已有名册`)
+      }
+    }
+    blueprint.ledger = ledger
+    if (addedChars || addedPlaces) {
+      log('rosterkeeper', 'info', `全书名册补到 ${characters.length} 人 / ${locations.length} 地`)
+      artifact(
+        'roster',
+        ledger
+          .map((l) => `【第 ${l.from}–${l.to} 章】${l.summary}`)
+          .join('\n'),
+      )
+    } else {
+      log('rosterkeeper', 'info', '这一版没有新出场的人或地方，名册保持原样')
+    }
+    return { characters: addedChars, locations: addedPlaces, volumes: ledger.length, failed }
+  })
+
+  /* ── 7d. 分镜：把原文拆成旁白与台词 ── */
   await step('script', 'scriptor', async () => {
     const stats = attachScripts(blueprint, characters)
     log('scriptor', 'info', `把 ${stats.beats} 句原文拆成旁白与台词：台词 ${stats.dialogue} 句，补写 ${stats.added} 句`)
     await enrichWithScriptor({ blueprint, characters, backend, runner, signal })
     artifact('script', scriptPreview(blueprint))
     return stats
+  })
+
+  /* ── 7e. 台词归因：补上每句台词是谁说的 ──
+     分镜师只认「名字 + 说话动词」这类硬证据，一本书里往往只标得出两成台词。
+     剩下那些不是认不出，而是要读懂上下文——那正是模型擅长的。它只补 who，
+     一个字都不改（`by: 'voicemaster'` 标出这些不来自原文的推断）。 */
+  await step('voice', 'voicemaster', async () => {
+    const before = voiceCoverage(blueprint)
+    const res = await attributeVoices({
+      blueprint,
+      characters,
+      backend,
+      agent: 'voicemaster',
+      ...(signal ? { signal } : {}),
+      spend,
+      log: (level, text) => log('voicemaster', level, text),
+    })
+    const after = voiceCoverage(blueprint)
+    if (res.assigned) {
+      log(
+        'voicemaster',
+        'info',
+        `补上 ${res.assigned} 句台词的说话人（${before.named}/${before.total} → ${after.named}/${after.total}）；只标人，一个字都没改`,
+      )
+    } else if (res.unattributed) {
+      log('voicemaster', 'info', `还有 ${res.unattributed} 句台词说不出是谁讲的，就让它留白`)
+    } else {
+      log('voicemaster', 'info', '所有台词都已经标出了说话人')
+    }
+    artifact(
+      'voice',
+      blueprint.scenes
+        .flatMap((s) => (s.script ?? []).filter((b) => b.kind === 'dialogue').slice(0, 6))
+        .map((b) => `${b.who ?? '（还说不出是谁）'}：${b.text.slice(0, 28)}`)
+        .join('\n'),
+    )
+    return { ...res, namedAfter: after.named, totalAfter: after.total }
+  })
+
+  /* ── 7f. 段内选择点：读到某一句就能选，不必等整章读完 ──
+     一场两万字只给一次选择，中间全是读——那不是 AVG，那是带目录的书。
+     这里在正文里挑 1-3 句让人坐不住的话，配几条只有到那一步才该出现的选项。
+     锚点必须逐字来自正文，对不上就丢掉这个选择点：宁可少一个，也不凭空插一个位置。 */
+  await step('checkpoints', 'levelwright', async () => {
+    const targets = blueprint.scenes.map((s) => s.id)
+    const order = blueprint.acts.flatMap((act) => {
+      const list = blueprint.scenes.filter((s) => s.actId === act.id)
+      list.sort((a, b) => (a.sourceRef?.chapter ?? 0) - (b.sourceRef?.chapter ?? 0))
+      return list
+    })
+    const scenes = order.length === blueprint.scenes.length ? order : blueprint.scenes
+    const nextOf = new Map<string, string>()
+    scenes.forEach((s, i) => {
+      const next = scenes[i + 1]
+      if (next) nextOf.set(s.id, next.id)
+    })
+    let placed = 0
+    let failed = 0
+    await pMap(
+      scenes,
+      Math.max(1, tuning.concurrency * 2),
+      async (scene) => {
+        if (signal?.aborted) return
+        if (!scene.passage.length || scene.passage.length < 2) return
+        const nextId = nextOf.get(scene.id)
+        try {
+          const res = await askJson({
+            backend,
+            agent: 'levelwright',
+            system: agentSystem('levelwright'),
+            user: JSON.stringify({
+              task: 'checkpoints',
+              scene: {
+                id: scene.id,
+                title: scene.title,
+                objective: scene.objective,
+                participants: scene.participants,
+                passage: scene.passage,
+              },
+              targets,
+              ...(nextId ? { nextId } : {}),
+              /* 选择点里的「先读下去」要指向本场：让读者在原来的位置接着读，
+                 而不是跳过剩下的原文直接换场——那等于把原文删了一截。 */
+              selfId: scene.id,
+              characters: characters.map((c) => ({ id: c.id, name: c.name, role: c.role })),
+            }),
+            coerce: (v) =>
+              coerceCheckpoints(v, {
+                scene,
+                targets,
+                ...(nextId ? { nextId } : {}),
+              }),
+            retries: 1,
+            ...(signal ? { signal } : {}),
+          })
+          spend(res.trace)
+          const list = res.value
+          if (Array.isArray(list) && list.length) {
+            scene.checkpoints = list
+            placed += list.length
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err
+          failed += 1
+          /* 没有段内选择点不影响主线：玩家读完这一场照样能选 */
+        }
+      },
+    )
+    if (placed) {
+      log(
+        'levelwright',
+        'info',
+        `在正文里放下 ${placed} 个段内选择点：读到那一句就能选，不必等整章读完`,
+      )
+      artifact(
+        'checkpoints',
+        scenes
+          .filter((s) => s.checkpoints?.length)
+          .slice(0, 8)
+          .map((s) => `【${s.title}】${(s.checkpoints ?? []).map((c) => `第 ${c.para + 1} 段后「${c.anchor.slice(0, 14)}…」`).join(' / ')}`)
+          .join('\n'),
+      )
+    } else {
+      log('levelwright', 'warn', failed ? '这一版没有放下段内选择点：读到段落末尾再选' : '这一版的场景篇幅短，不需要段内选择点')
+    }
+    return { placed, failed }
   })
 
   /* ── 7d. 人物支线：给每个主角织出只有他才走得到的那几步 ──
@@ -1025,10 +1502,44 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     return { variants: res.variants, edits: res.edits }
   })
 
-  /* ── 8. 校验 ── */
-  await step('validate', 'arbiter', async () => {
-    const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend })
-    if (!issues.length) log('arbiter', 'info', '没有发现结构性问题')
+  /* ── 8. 结构体检 ──
+     这一步以前只把问题写进日志：死路、悬空、没有依据的选项，编完之后没人管。
+     现在换成一个纯代码的体检器，问题会**落进蓝图**（`blueprint.audit`），
+     在编辑器里变成一份待办清单——能点进去、能改掉、能复查。
+     模型（因果校验官）只作为补充意见：它看的是语义，代码看的是结构。 */
+  await step('audit', 'arbiter', async () => {
+    const report = auditBlueprint(blueprint)
+    blueprint.audit = report
+    const errors = report.issues.filter((i) => i.severity === 'error')
+    const warns = report.issues.filter((i) => i.severity === 'warn')
+    if (!report.issues.length) {
+      log('arbiter', 'info', `结构体检通过：${report.rules} 条规则全部无问题`)
+    } else {
+      log(
+        'arbiter',
+        errors.length ? 'warn' : 'info',
+        `结构体检：${errors.length} 处必须修、${warns.length} 处建议修（共 ${report.rules} 条规则）`,
+      )
+      for (const issue of report.issues.slice(0, 6)) {
+        log('arbiter', issue.severity === 'error' ? 'warn' : 'info', `· ${issue.message}${issue.fix ? ` 建议：${issue.fix}` : ''}`)
+      }
+      artifact(
+        'audit',
+        report.issues
+          .slice(0, 20)
+          .map((i) => `[${i.severity}] ${i.code} · ${i.message}`)
+          .join('\n'),
+      )
+    }
+    /* 模型的语义意见：失败不影响成书，问题只写进日志供参考 */
+    try {
+      const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend })
+      if (issues.length) log('arbiter', 'info', `因果校验官另有 ${issues.length} 条意见（不进待办，供参考）`)
+    } catch (err) {
+      if (signal?.aborted) throw err
+      log('arbiter', 'warn', '因果校验官这次没能给出意见，结构体检的结果不受影响')
+    }
+    return { issues: report.issues.length, errors: errors.length }
   })
 
   /* ── 9. 装订 ── */
@@ -1054,6 +1565,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     writeNovel(meta.id, raw)
     writeBible(meta.id, bible)
     blueprint.coverage = coverage
+    blueprint.steps = stamps
     writeBlueprint(meta.id, blueprint)
 
     const done: ProjectMeta = {
@@ -1075,6 +1587,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       },
       hasSave: false,
       coverage,
+      recipe: stampRecipe,
       ...(adaptation ? { adaptation, adaptationApplied: adaptRes.applied } : {}),
     }
     writeMeta(done)
@@ -1197,6 +1710,27 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
     blueprint.endings.push({ ...e, id: blueprint.endings.some((x) => x.id === e.id) ? `${e.id}_x${blueprint.endings.length}` : e.id })
     seenEnding.add(e.title)
   }
+
+  /* ── 逐场选项：只给新场景写，老场景的选项一个字都不碰 ── */
+  await step('options', 'levelwright', async () => {
+    const res = await planOptions({
+      blueprint,
+      locations: bible.locations,
+      characters: bible.characters,
+      backend,
+      runner,
+      ...(signal ? { signal } : {}),
+      spend,
+      concurrency: tuning.concurrency,
+      sceneIds: added.map((s) => s.id),
+    })
+    log('levelwright', 'info', `新场景写了 ${res.branches} 条选项${res.fallback ? `（${res.fallback} 场用出口兜底）` : ''}`)
+    artifact(
+      'options',
+      added.map((s) => `【${s.title}】${s.branches.map((b) => `${b.kind}:${b.text}`).join(' / ')}`).join('\n'),
+    )
+    return res
+  })
 
   const addedIds = added.map((s) => s.id)
   await step('passage', 'levelwright', async () => {

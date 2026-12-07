@@ -2,12 +2,17 @@
  * 游玩期引擎：纯计算，不调用任何模型。
  *
  * 一本书在编译期就已经把场景、原文段落、选项、阈值、结局全部定好；
- * 玩家每做一个选择，这里只做三件事：判定 → 结算 → 翻到下一场的原文。
+ * 玩家每做一个选择，这里只做三件事：判定 → 结算 → 往下读一段原文。
  * 因此「忠于原文」是结构性的——正文永远是 compile 阶段装订进去的小说原句。
+ *
+ * 阅读是分段的：一口气读到下一个「段内选择点」为止，读到那一句就能选，
+ * 不必等把整章两万字读完。读本身不消耗回合、不掷骰、不改数值。
  */
 
 import type {
   Blueprint,
+  Checkpoint,
+  Choice,
   Ending,
   GameState,
   NpcLine,
@@ -15,10 +20,12 @@ import type {
   StateDelta,
   TurnRecord,
   WorldBible,
+  Beat,
 } from '../../../shared/types.ts'
 import { newId, nowIso } from '../util/misc.ts'
 import { scriptOf } from '../pipeline/beats.ts'
 import {
+  advanceReading,
   applyDelta,
   branchChoices,
   checkEnding,
@@ -65,6 +72,63 @@ export interface PlayResult {
   record: TurnRecord
   state: GameState
   ending?: Ending
+  /** 读完这一回合后站在哪个段内选择点上 */
+  checkpoint?: Checkpoint
+  /** 本场还剩多少段没读 */
+  remaining: number
+}
+
+export interface ReadOptions {
+  session: SessionData
+  bible: WorldBible
+  blueprint: Blueprint
+}
+
+export interface ReadResult {
+  state: GameState
+  /** 这一口气新读到的原文（已套用身份变体） */
+  passage: string[]
+  beats: Beat[]
+  npcs: NpcLine[]
+  checkpoint?: Checkpoint
+  remaining: number
+  choices: Choice[]
+}
+
+/** 这一段读到的原文里有哪些台词与分镜（按段落区间裁出来）。 */
+function chunkLines(blueprint: Blueprint, bible: WorldBible, sceneId: string, state: GameState, from: number, upto: number, text: string): { beats: Beat[]; npcs: NpcLine[] } {
+  const here = sceneOf(blueprint, sceneId)
+  const npcs = (here?.lines ?? []).filter((l) => text.includes(l.line))
+  const beats = scriptOf(blueprint, sceneId, bible.characters).filter((b) =>
+    typeof b.para === 'number' ? b.para >= from && b.para < upto : text.includes(b.text.slice(0, 8)),
+  )
+  void state
+  return { beats, npcs }
+}
+
+/**
+ * 往下读一口气：读到下一个段内选择点，或一口气读到本场末尾。
+ *
+ * 不消耗回合、不掷骰、不改数值——只是把阅读游标往前推。
+ */
+export function readOn({ session, bible, blueprint }: ReadOptions): ReadResult {
+  const step = advanceReading(blueprint, session.state)
+  const state = step.state
+  const here = currentScene(blueprint, state)
+  const view = viewScene(here, state, undefined, variantNames(blueprint, bible))
+  const passage = view.passage.slice(step.from, step.upto)
+  const { beats, npcs } = chunkLines(blueprint, bible, here.id, state, step.from, step.upto, passage.join(''))
+  session.state = state
+  session.updatedAt = nowIso()
+  return {
+    state,
+    passage,
+    beats,
+    npcs,
+    ...(step.checkpoint ? { checkpoint: step.checkpoint } : {}),
+    remaining: step.remaining,
+    choices: branchChoices(blueprint, state),
+  }
 }
 
 export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: PlayOptions): PlayResult {
@@ -77,7 +141,10 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   const target = sceneOf(blueprint, branch.to)
   if (!target) throw new PlayError('这个选项指向的场景不存在，请重新编译这本书')
 
-  const turn = prev.turn + 1
+  /* 「先读下去」不是一次抉择：它不换场、不检定、不给数值，只是让读者接着往下读。
+     把它算成一回合，等于说「翻页也算行动」——所以回合数原地不动。 */
+  const reading = target.id === before.id && !branch.check && !branch.effects && !branch.failEffects
+  const turn = reading ? prev.turn : prev.turn + 1
   /* 检定吃主角能力的常驻加值：这就是「选一项能力」在规则上的重量 */
   const check = branch.check
     ? roll({
@@ -97,21 +164,25 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   }
 
   let state = applyDelta(prev, delta, blueprint)
-  state = moveTo(state, blueprint, target.id)
+  /* to 指向本场 = 「接着往下读」，不是换场 */
+  const staying = target.id === before.id
+  if (!staying) state = moveTo(state, blueprint, target.id)
   state = { ...state, turn }
+
+  /* 结算之后才往下读：换场从新一场第一段读起，留在本场就从当前游标接着读 */
+  const step = advanceReading(blueprint, state)
+  state = step.state
+  const here = currentScene(blueprint, state)
+  /* 同一段原文在不同身份/能力/来路下可能读到不同的版本。
+     没有变体命中时，这里返回的就是 passage 本身——原文一个字都没变。 */
+  const view = viewScene(here, state, branch.id, variantNames(blueprint, bible))
+  const passage = view.passage.slice(step.from, step.upto)
+  const { beats, npcs } = chunkLines(blueprint, bible, here.id, state, step.from, step.upto, passage.join(''))
 
   const choices = branchChoices(blueprint, state)
   const hit = checkEnding(blueprint, state, maxTurns)
   const ending = hit ? hit.ending : undefined
   if (ending) state = { ...state, endingId: ending.id }
-
-  const passage = target.passage ?? []
-  /* 同一场原文在不同身份/能力/来路下可能读到不同的版本。
-     没有变体命中时，这里返回的就是 passage 本身——原文一个字都没变。 */
-  const view = viewScene(target, state, branch.id, variantNames(blueprint, bible))
-  const npcs: NpcLine[] = target.lines ?? []
-  /* 分镜：老工程没有 script 时现拆一份，保证界面永远有旁白与台词可读 */
-  const beats = scriptOf(blueprint, target.id, bible.characters)
 
   const record: TurnRecord = {
     id: newId('turn'),
@@ -119,15 +190,17 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
     at: nowIso(),
     choiceId: branch.id,
     choiceText: branch.text,
-    passage: view.passage,
+    passage,
     beats,
-    narration: view.passage.join('\n\n'),
+    narration: passage.join('\n\n'),
     npcs,
     ...(check ? { check } : {}),
     delta,
     choices,
     sceneBefore: before.id,
-    sceneAfter: target.id,
+    sceneAfter: here.id,
+    fromPara: step.from,
+    ...(step.checkpoint ? { checkpointId: step.checkpoint.id } : {}),
     ...(view.ids.length ? { variantIds: view.ids, variantEdits: view.edits } : {}),
   }
 
@@ -135,7 +208,13 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   session.state = state
   session.updatedAt = nowIso()
 
-  return { record, state, ...(ending ? { ending } : {}) }
+  return {
+    record,
+    state,
+    ...(ending ? { ending } : {}),
+    ...(step.checkpoint ? { checkpoint: step.checkpoint } : {}),
+    remaining: step.remaining,
+  }
 }
 
 /** 当前场景的原文，用于「重读这一场」。 */

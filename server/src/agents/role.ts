@@ -12,6 +12,8 @@ import type { AgentKey, AgentTrace } from '../../../shared/types.ts'
 import { AGENT_NAMES } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
 import { getSettings } from '../llm/settings.ts'
+import type { CoerceFailure } from '../util/coerce-result.ts'
+import { MAX_COERCE_ISSUES, describeIssues, isCoerceFailure } from '../util/coerce-result.ts'
 import { asRecord, parseJsonLoose } from '../util/json.ts'
 
 export class RoleError extends Error {
@@ -100,13 +102,20 @@ export function isTransientMessage(msg: string): boolean {
 
 /** 跑一次角色智能体，返回纯文本 + 调用轨迹。 */
 export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
+  /* 按角色分档的模型：挂在上面的 forRole 决定这一步该用哪个后端。
+     解析不出来就用全局后端，分档是优化，不该让编译翻车。 */
+  let backend = options.backend
+  if (backend.forRole) {
+    const scoped = await backend.forRole(options.agent)
+    if (scoped) backend = scoped
+  }
   const started = performance.now()
   const agent = new Agent({
-    streamFn: options.backend.streamFn,
+    streamFn: backend.streamFn,
     ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     initialState: {
       systemPrompt: options.system,
-      model: options.backend.model as Model<Api>,
+      model: backend.model as Model<Api>,
       tools: [],
     },
   })
@@ -123,7 +132,7 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
     }
   })
 
-  const timeoutMs = options.timeoutMs ?? budgetTimeoutMs(options.backend.model, configuredTimeoutMs())
+  const timeoutMs = options.timeoutMs ?? budgetTimeoutMs(backend.model, configuredTimeoutMs())
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
@@ -197,8 +206,14 @@ export async function runRole(options: RoleRunOptions): Promise<RoleRunResult> {
 
 export interface AskJsonOptions<T> extends Omit<RoleRunOptions, 'agent'> {
   agent: AgentKey
-  /** 把模型输出的对象校验/规整成目标结构；返回 null 表示不合格 */
-  coerce: (value: Record<string, unknown>) => T | null
+  /**
+   * 把模型输出的对象校验/规整成目标结构。
+   *
+   * 不合格有两种说法：返回 null（旧写法，等于「结构与约定不符」），
+   * 或者返回 `coerceFail('scenes[2].branches 缺 to 字段', ...)`——后者能让修复请求
+   * 指名道姓地告诉模型哪里错了，而不是让它原样再猜一遍。
+   */
+  coerce: (value: Record<string, unknown>) => T | CoerceFailure | null
   /** 失败了带着错误信息重试的次数 */
   retries?: number
 }
@@ -220,7 +235,7 @@ export interface AskJsonResult<T> {
  */
 export async function askJson<T>(options: AskJsonOptions<T>): Promise<AskJsonResult<T>> {
   const retries = options.retries ?? 2
-  let lastError = ''
+  let lastIssues: string[] = []
   let lastTrace: AgentTrace | undefined
   let promptText = options.user
   let inputChars = options.user.length
@@ -243,17 +258,34 @@ export async function askJson<T>(options: AskJsonOptions<T>): Promise<AskJsonRes
     }
     lastTrace = res.trace
     const parsed = parseJsonLoose(res.text)
-    const value = parsed ? options.coerce(asRecord(parsed) ?? {}) : null
+    let value: T | null = null
+    if (parsed) {
+      const out = options.coerce(asRecord(parsed) ?? {})
+      if (isCoerceFailure(out)) lastIssues = out.issues.length ? out.issues : ['输出结构与约定不符']
+      else value = (out ?? null) as T | null
+    } else {
+      lastIssues = ['无法解析为 JSON（请只输出一个完整的 JSON 值，不要代码块、不要解释）']
+    }
     if (value !== null) {
       return { value, trace: { ...res.trace, inputChars }, attempts: attempt }
     }
-    lastError = parsed ? '结构与约定不符' : '无法解析为 JSON'
     if (attempt <= retries) {
-      promptText = `${options.user}\n\n---\n【修复请求 ${attempt}】你上一次的输出${lastError}。请严格只输出一个 JSON 值，不要代码块、不要解释、不要多余文字。`
+      const listed = lastIssues
+        .slice(0, MAX_COERCE_ISSUES)
+        .map((x, i) => `${i + 1}. ${x.length > 120 ? `${x.slice(0, 120)}…` : x}`)
+        .join('\n')
+      promptText = `${options.user}
+
+---
+【修复请求 ${attempt}】你上一次的输出有这些问题：
+${listed}
+
+请只针对上面这几条修正，其余内容保持原样；严格只输出一个 JSON 值，不要代码块、不要解释、不要多余文字。`
       inputChars = promptText.length
     }
   }
   const snippet = (lastTrace?.raw ?? '').slice(0, 240).replace(/\s+/g, ' ')
+  const lastError = describeIssues(lastIssues)
   /* 输出被截断时，最后一次的 raw 也一定是不完整的，标出来让上层换个问法 */
   const cut = /stop=length/.test(lastError) || (lastTrace?.stopReason ?? '') === 'length'
   throw new RoleError(
@@ -284,7 +316,7 @@ export interface AskShrinkOptions<T> {
   system: string
   /** 按 scale 拼用户消息；scale < 1 时应该要求更少的东西 */
   build: (scale: number) => string
-  coerce: (value: Record<string, unknown>) => T | null
+  coerce: (value: Record<string, unknown>) => T | CoerceFailure | null
   signal?: AbortSignal
   rawLimit?: number
   /** 截断后要不要自动收缩；默认 true。少数步骤（如叙事正文）不需要 */

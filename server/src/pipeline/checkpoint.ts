@@ -13,9 +13,10 @@
  */
 
 import { createHash } from 'node:crypto'
-import type { Avatar, Character, GameLocation } from '../../../shared/types.ts'
+import type { Avatar, Character, CompileRecipe, GameLocation } from '../../../shared/types.ts'
 import type { MetaOut, WorldOut } from './coerce.ts'
 import type { LevelOut } from './compile.ts'
+import { recipeKey as recipeKeyOf } from './recipe.ts'
 import { projectDir } from '../store/projects.ts'
 import { readJsonOr, writeJson, removeFile, exists, ensureDir } from '../util/fsx.ts'
 
@@ -24,6 +25,10 @@ export interface Checkpoint {
   v: number
   /** 原文 + 编译范围的指纹 */
   fingerprint: string
+  /** 配方指纹：模型、参数、提示词任何一项变了，断点就不再适用 */
+  recipeKey?: string
+  /** 完整配方：断点作废时用它算「到底差在哪」，说人话 */
+  recipe?: CompileRecipe
   /** 本次编到第几章（含） */
   chapters: number
   savedAt: string
@@ -36,9 +41,17 @@ export interface Checkpoint {
   level?: Record<string, LevelOut>
   /** 主角铸形结果：重跑时复用它，否则玩家已经选过的人会凭空消失 */
   avatars?: Avatar[]
+  /**
+   * 后段步骤的产出（键与 STEPS 里的 id 一致）。
+   *
+   * 前半本最贵的是「读全书」的那几步，但最容易失败的往往在最后几步
+   * （台词归因、段内选择点）。只存前半段，等于每次失败都要重跑后半段的
+   * 全部分批调用——这里把后半段也算进断点。
+   */
+  later?: Record<string, unknown>
 }
 
-const VERSION = 1
+const VERSION = 2
 
 function checkpointPath(id: string): string {
   return `${projectDir(id)}/checkpoint.json`
@@ -51,7 +64,17 @@ export function fingerprintOf(text: string, chapters: number): string {
   return createHash('sha1').update(`${text.length}|${chapters}|${head}|${tail}`).digest('hex')
 }
 
-export function readCheckpoint(id: string, fingerprint: string): Checkpoint | null {
+export function readCheckpoint(id: string, fingerprint: string, recipeKey?: string): Checkpoint | null {
+  const cp = readJsonOr<Checkpoint>(checkpointPath(id))
+  if (!cp || cp.v !== VERSION) return null
+  if (cp.fingerprint !== fingerprint) return null
+  /* 配方变了，旧断点作废：不能拿上一套模型/提示词编出来的半本书接着往下跑 */
+  if (recipeKey && cp.recipeKey && cp.recipeKey !== recipeKey) return null
+  return cp
+}
+
+/** 这份断点是不是因为配方不同而被作废的（用来在日志里说清楚为什么没续上）。 */
+export function staleRecipeCheckpoint(id: string, fingerprint: string): Checkpoint | null {
   const cp = readJsonOr<Checkpoint>(checkpointPath(id))
   if (!cp || cp.v !== VERSION) return null
   if (cp.fingerprint !== fingerprint) return null
@@ -69,8 +92,16 @@ export function clearCheckpoint(id: string): void {
 }
 
 /** 新建一个空断点。 */
-export function newCheckpoint(fingerprint: string, chapters: number): Checkpoint {
-  return { v: VERSION, fingerprint, chapters, savedAt: new Date().toISOString(), level: {} }
+export function newCheckpoint(fingerprint: string, chapters: number, recipe?: CompileRecipe): Checkpoint {
+  return {
+    v: VERSION,
+    fingerprint,
+    ...(recipe ? { recipe, recipeKey: recipeKeyOf(recipe) } : {}),
+    chapters,
+    savedAt: new Date().toISOString(),
+    level: {},
+    later: {},
+  }
 }
 
 /** 统计断点里已经存了哪些步骤，用来在日志里告诉用户「复用了什么」。 */
@@ -83,4 +114,6 @@ export function checkpointSteps(cp: Checkpoint | null): string[] {
   if (cp.avatars?.length) out.push('avatar')
   if (cp.plot?.length) out.push('plot')
   if (cp.level && Object.keys(cp.level).length) out.push('level')
-  return out}
+  for (const key of Object.keys(cp.later ?? {})) out.push(key)
+  return out
+}

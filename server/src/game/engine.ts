@@ -15,6 +15,7 @@ import type {
   BranchRequirement,
   Character,
   CheckOutcome,
+  Checkpoint,
   Choice,
   Ending,
   GameLocation,
@@ -86,6 +87,7 @@ export function initState(bible: WorldBible, blueprint: Blueprint, pick?: Avatar
     agenda,
     foreshadow: [],
     visitedScenes: opening ? [opening.id] : [],
+    cursor: 0,
     ...(avatar ? { avatarId: avatar.id } : {}),
     ...(talent ? { talentId: talent.id } : {}),
   }
@@ -220,7 +222,7 @@ export function requirementGap(state: GameState, req: BranchRequirement | undefi
 export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] {
   const here = currentScene(blueprint, state)
   const out: Choice[] = []
-  for (const b of here.branches ?? []) {
+  for (const b of activeBranches(here, state)) {
     if (b.requires?.avatar && b.requires.avatar !== state.avatarId) continue
     const gap = requirementGap(state, b.requires)
     out.push({
@@ -232,12 +234,15 @@ export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] 
       ...(gap ? { hint: b.hint || gap } : b.hint ? { hint: b.hint } : {}),
       ...(b.check ? { check: { stat: b.check.stat, label: statLabel(b.check.stat), dc: b.check.dc } } : {}),
     })
-    if (out.length >= 6) break
   }
-  return out
-}
-
-/**
+  /* 选项要能一屏读完。原典那条永远留下——读者得知道「顺着书走」是哪一条；
+     其余的按「能点的在前、锁着的在后」排，锁着的最多留两条：
+     摆一排灰选项只会让人觉得自己玩错了，留两条是提醒「还有别的活法」。 */
+  const canon = out.filter((c) => c.kind === 'canon').slice(0, 2)
+  const open = out.filter((c) => c.kind !== 'canon' && !c.locked)
+  const shut = out.filter((c) => c.kind !== 'canon' && c.locked).slice(0, 2)
+  return [...canon, ...open, ...shut].slice(0, 5)
+}/**
  * 找到一条选项。
  *
  * 这里也要挡住「不是你的那条路」：`branchChoices` 只是不显示，
@@ -245,7 +250,7 @@ export function branchChoices(blueprint: Blueprint, state: GameState): Choice[] 
  */
 export function findBranch(blueprint: Blueprint, state: GameState, branchId: string): Branch | undefined {
   const here = currentScene(blueprint, state)
-  const branch = (here.branches ?? []).find((b) => b.id === branchId)
+  const branch = activeBranches(here, state).find((b) => b.id === branchId)
   if (!branch) return undefined
   if (branch.requires?.avatar && branch.requires.avatar !== state.avatarId) return undefined
   return branch
@@ -356,9 +361,83 @@ export function moveTo(state: GameState, blueprint: Blueprint, sceneId: string):
   state.sceneId = target.id
   state.actId = target.actId
   state.locationId = target.locationId
+  /* 新的一场从第一段读起；上一场停在哪一个选择点上不再作数 */
+  state.cursor = 0
+  delete state.checkpointId
   if (!state.visitedScenes.includes(target.id)) state.visitedScenes.push(target.id)
   if (!state.agenda.includes(target.objective)) state.agenda = [target.objective, ...state.agenda].slice(0, 5)
   return state
+}
+
+/* ─────────────────────────── 阅读与段内选择点 ─────────────────────────── */
+
+/** 这一场的段内选择点，按出现位置排序。 */
+export function sceneCheckpoints(here: Scene): Checkpoint[] {
+  return (here.checkpoints ?? []).slice().sort((a, b) => a.para - b.para)
+}
+
+/** 玩家此刻站在哪个选择点上（读到了它那一句之后）。 */
+export function activeCheckpoint(here: Scene, state: GameState): Checkpoint | undefined {
+  if (!state.checkpointId) return undefined
+  return (here.checkpoints ?? []).find((c) => c.id === state.checkpointId)
+}
+
+/** 接下来该给哪些选项：站在段内选择点上就是它的，否则是这一场读完后的。 */
+export function activeBranches(here: Scene, state: GameState): Branch[] {
+  const cp = activeCheckpoint(here, state)
+  return cp ? cp.branches : (here.branches ?? [])
+}
+
+/** 本场还剩多少段没读。 */
+export function remainingParas(here: Scene, state: GameState): number {
+  return Math.max(0, here.passage.length - Math.max(0, state.cursor))
+}
+
+/** 下一口气读到哪一段为止（含），以及读完后会站在哪个选择点上。 */
+function readTarget(here: Scene, state: GameState): { upto: number; checkpoint?: Checkpoint } {
+  const total = here.passage.length
+  const cursor = Math.min(Math.max(0, state.cursor), total)
+  const cp = sceneCheckpoints(here).find((c) => c.para >= cursor && c.id !== state.checkpointId)
+  if (cp) return { upto: Math.min(total, cp.para + 1), checkpoint: cp }
+  return { upto: total }
+}
+
+export interface ReadStep {
+  state: GameState
+  /** 这一口气新读到的原文段落（未套用身份变体） */
+  paras: string[]
+  /** 从第几段读起（含）与读到第几段为止（不含）——套变体时按这个区间切片 */
+  from: number
+  upto: number
+  /** 读完后站在哪个选择点上（没有就是读到了本场末尾） */
+  checkpoint?: Checkpoint
+  /** 本场还剩多少段没读 */
+  remaining: number
+}
+
+/**
+ * 往下读一口气：读到下一个段内选择点为止，或者一口气读到本场末尾。
+ *
+ * 这一步不改任何数值、不掷骰、不换场——它只推进阅读游标。
+ * 段内选择点就是靠它落地的：一章两万字不必等读完全部才做选择，
+ * 读到那一句就能选，而且选项仍然锚在原文上。
+ */
+export function advanceReading(blueprint: Blueprint, state: GameState): ReadStep {
+  const here = currentScene(blueprint, state)
+  const total = here.passage.length
+  const from = Math.min(Math.max(0, state.cursor), total)
+  const target = readTarget(here, state)
+  const next: GameState = { ...state, cursor: target.upto }
+  if (target.checkpoint) next.checkpointId = target.checkpoint.id
+  else delete next.checkpointId
+  return {
+    state: next,
+    paras: here.passage.slice(from, target.upto),
+    from,
+    upto: target.upto,
+    ...(target.checkpoint ? { checkpoint: target.checkpoint } : {}),
+    remaining: Math.max(0, total - target.upto),
+  }
 }
 
 export interface EndingHit {

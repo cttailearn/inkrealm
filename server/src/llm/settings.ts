@@ -1,6 +1,9 @@
 import path from 'node:path'
-import type { ModelProfile, ReasoningEffort, Settings } from '../../../shared/types.ts'
+import type { AgentKey, ModelProfile, ReasoningEffort, RoleModel, Settings } from '../../../shared/types.ts'
+import { AGENT_KEYS } from '../../../shared/types.ts'
 import { DATA_DIR, readJson, readJsonOr, writeJson } from '../util/fsx.ts'
+import { asRecord, asString } from '../util/json.ts'
+import { clearRoleBackends } from './backend.ts'
 import { presetOf, PROVIDER_PRESETS } from './providers.ts'
 
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json')
@@ -86,6 +89,32 @@ export function saveSettings(patch: Partial<Settings>): Settings {
   return next
 }
 
+/** 一个角色单独指定的模型；只保留允许的字段，全空就当作没配。 */
+function cleanRoleModel(raw: unknown): RoleModel | null {
+  const rec = asRecord(raw)
+  const out: RoleModel = {}
+  const provider = asString(rec['provider'], '').trim()
+  if (provider && PROVIDER_PRESETS.some((p) => p.id === provider)) out.provider = provider
+  const model = asString(rec['model'], '').trim()
+  if (model) out.model = model.slice(0, 120)
+  const temperature = Number(rec['temperature'])
+  if (Number.isFinite(temperature)) out.temperature = Math.max(0, Math.min(1.5, temperature))
+  const maxTokens = Number(rec['maxTokens'])
+  if (Number.isFinite(maxTokens) && maxTokens > 0) out.maxTokens = clampInt(maxTokens, 'maxTokens', DEFAULT_SETTINGS.maxTokens)
+  return Object.keys(out).length ? out : null
+}
+
+/** 整张「角色 → 模型」表：空对象表示全部沿用全局设置。 */
+function cleanRoleModels(raw: unknown): Record<string, RoleModel> | undefined {
+  const rec = asRecord(raw)
+  const out: Record<string, RoleModel> = {}
+  for (const key of AGENT_KEYS) {
+    const entry = cleanRoleModel(rec[key])
+    if (entry) out[key] = entry
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
 /** 校验并保存前端提交的补丁；非法字段直接丢弃，不做静默破坏。 */
 export function parseSettingsPatch(patch: Partial<Settings>): Settings {
   const clean: Partial<Settings> = {}
@@ -101,6 +130,8 @@ export function parseSettingsPatch(patch: Partial<Settings>): Settings {
     clean.reasoning = patch.reasoning as ReasoningEffort
   }
   if (typeof patch.vision === 'boolean') clean.vision = patch.vision
+  /* roleModels 传 null / {} 表示「全部恢复成全局模型」 */
+  if (patch.roleModels !== undefined) clean.roleModels = cleanRoleModels(patch.roleModels)
   for (const key of [
     'chaptersPerBatch',
     'scenesPerBatch',
@@ -113,7 +144,10 @@ export function parseSettingsPatch(patch: Partial<Settings>): Settings {
     const value = patch[key]
     if (typeof value === 'number' && Number.isFinite(value)) clean[key] = clampInt(value, key, DEFAULT_SETTINGS[key])
   }
-  return saveSettings(clean)
+  const saved = saveSettings(clean)
+  /* 分档模型换了，缓存里的后端要跟着失效 */
+  clearRoleBackends()
+  return saved
 }
 
 export function isLocal(s: Settings): boolean {

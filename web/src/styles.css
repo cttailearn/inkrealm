@@ -1113,6 +1113,34 @@ a { color: var(--gold); }
 
 /* 继续读：原文分屏，读完才给选项 */
 .read-on{width:100%;justify-content:center;padding:11px 16px;font-size:13.5px;letter-spacing:.04em}
+/* 「接着往下读」摆在选项的位置上：这一口气没读完，先别急着让他做决定 */
+.read-sheet .read-next{width:100%;justify-content:center;padding:13px 16px;font-size:14px;letter-spacing:.05em}
+.read-sheet .choice-foot{margin-top:10px}
+
+/* 停在正文的哪一句上：这句话逐字来自小说，先把它摆出来再给选项，
+   否则读者只看到「路分开了」，却不知道自己读到哪儿了。 */
+.cp-anchor-line{
+  font-family:var(--serif);
+  font-size:14.6px;line-height:1.85;
+  color:var(--ink);
+  padding:10px 12px 10px 13px;
+  margin:0 0 14px;
+  border-left:2px solid rgba(211,168,106,.5);
+  background:rgba(211,168,106,.05);
+  border-radius:0 8px 8px 0;
+}
+.cp-anchor-line .cp-label{
+  display:inline-block;
+  font-family:var(--sans);
+  font-size:10.8px;letter-spacing:.1em;
+  color:var(--gold);
+  text-transform:uppercase;
+  margin-right:9px;
+  padding:1px 6px;
+  border:1px solid rgba(211,168,106,.32);
+  border-radius:4px;
+  vertical-align:2px;
+}
 
 /* 游玩页：整页锁一屏，三栏各自滚动，读长文时左右栏不会跟着空掉 */
 .game-page{padding:0;max-width:none;width:100%;height:calc(100vh - 60px);overflow:hidden}
@@ -1450,6 +1478,109 @@ kbd{
   max-height: 120px;
   overflow: hidden;
 }
+
+.passage-full {
+  margin-top: 10px;
+  border-left: 2px solid rgba(211, 168, 106, .45);
+  padding: 2px 0 2px 12px;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.passage-para {
+  margin: 0 0 10px;
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 13.6px;
+  line-height: 1.95;
+  text-indent: 2em;
+  position: relative;
+}
+
+.passage-para .para-no {
+  position: absolute;
+  left: -14px;
+  top: 4px;
+  font-size: 9.5px;
+  color: var(--ink-dim);
+  font-family: var(--sans);
+  text-indent: 0;
+  opacity: .65;
+}
+
+.split-row { flex-wrap: wrap; }
+
+.cp-row {
+  border-left: 2px solid rgba(121, 168, 154, .5);
+  padding: 4px 0 4px 12px;
+  margin-bottom: 10px;
+}
+
+.cp-anchor {
+  font-family: var(--serif);
+  font-size: 12.8px;
+  color: var(--ink-dim);
+  line-height: 1.7;
+  margin-bottom: 4px;
+}
+
+.cp-para {
+  font-family: var(--sans);
+  font-size: 10px;
+  color: var(--jade);
+  border: 1px solid rgba(121, 168, 154, .4);
+  border-radius: 4px;
+  padding: 0 4px;
+  margin-right: 6px;
+}
+
+.audit-counts { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+
+.audit-count {
+  font-size: 10.8px;
+  border-radius: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  color: var(--ink-dim);
+}
+
+.audit-count.error { color: #e08a72; border-color: rgba(194, 73, 47, .5); }
+.audit-count.warn { color: var(--gold); border-color: rgba(211, 168, 106, .45); }
+.audit-count.info { color: var(--jade); border-color: rgba(121, 168, 154, .4); }
+
+.audit-row {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin-bottom: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.audit-row.jumpable { cursor: pointer; }
+.audit-row.jumpable:hover { border-color: rgba(211, 168, 106, .5); background: rgba(211, 168, 106, .05); }
+.audit-row.error { border-color: rgba(194, 73, 47, .38); }
+
+.audit-sev { font-size: 10px; letter-spacing: .08em; color: var(--ink-dim); }
+.audit-row.error .audit-sev { color: #e08a72; }
+.audit-row.warn .audit-sev { color: var(--gold); }
+.audit-msg { font-size: 12.2px; line-height: 1.65; color: var(--ink); }
+.audit-fix { font-size: 11.4px; line-height: 1.6; color: var(--ink-dim); }
+
+.proposal-row {
+  border: 1px solid rgba(211, 168, 106, .3);
+  border-radius: 8px;
+  padding: 8px 9px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.proposal-head { display: flex; align-items: center; gap: 7px; }
+.proposal-text { font-size: 12.8px; color: var(--ink); line-height: 1.5; }
+.proposal-why { font-size: 11.4px; line-height: 1.6; color: var(--ink-dim); font-family: var(--serif); }
 
 .editor-section-head {
   display: flex;
