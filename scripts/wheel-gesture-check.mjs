@@ -71,19 +71,49 @@ async function expect(label, wantDelta, run) {
 try {
   await page.goto(base, { waitUntil: 'networkidle' })
   await page.locator('.project-card').first().waitFor({ timeout: 30000 })
-  await page
-    .locator('.project-card', { hasText: target.title })
-    .first()
-    .getByRole('button', { name: /继续游玩|开始游玩|游玩/ })
-    .first()
-    .click()
+  const card = page.locator('.project-card', { hasText: target.title }).first()
+  /* 上一次跑完可能停在结局卡片上——那不是正文，测不出翻页。
+     有「重新开始」就先重新开一局：它点完会直接进游戏，不用再点「继续游玩」。 */
+  const restart = card.getByRole('button', { name: '重新开始' })
+  const restarted = (await restart.count()) > 0
+  if (restarted) {
+    await restart.first().click()
+  } else {
+    await card
+      .getByRole('button', { name: /继续游玩|开始游玩|游玩/ })
+      .first()
+      .click()
+  }
   await page.locator('.reader-flow').waitFor({ timeout: 30000 })
   await page.waitForTimeout(1200)
 
-  const geo = await page.evaluate(() => {
-    const r = document.querySelector('.reader')
-    return { width: r.clientWidth, pages: Math.round(document.querySelector('.reader-flow').scrollWidth / r.clientWidth) }
-  })
+  const measure = () =>
+    page.evaluate(() => {
+      const r = document.querySelector('.reader')
+      return { width: r.clientWidth, pages: Math.round(document.querySelector('.reader-flow').scrollWidth / r.clientWidth) }
+    })
+
+  /* 一场正文可能只有一屏——那就「接着往下读」，把这一场剩下的段落也铺上来；
+     若这一场已经读完、正等着选路，就选一条继续。目标是凑够三屏，测翻页手感，
+     不是测某一章的长短。 */
+  let geo = await measure()
+  for (let i = 0; i < 12 && geo.pages < 3; i++) {
+    const next = page.locator('.read-next')
+    if ((await next.count()) > 0) {
+      await next.first().click()
+      console.log(`  · 接着往下读（${geo.pages} 屏）`)
+    } else {
+      const choice = page.locator('.choice-sheet button.choice-row:not(.locked)').first()
+      if ((await choice.count()) === 0) {
+        console.log(`  · 既没有「接着往下读」也没有选项，停在 ${geo.pages} 屏`)
+        break
+      }
+      console.log(`  · 选一条继续（${geo.pages} 屏）`)
+      await choice.click()
+    }
+    await page.waitForTimeout(800)
+    geo = await measure()
+  }
   console.log(`阅读区 ${geo.width}px · ${geo.pages} 屏\n`)
   if (geo.pages < 3) {
     console.error('✗ 这本书只有不到三屏，测不了一次手势翻几屏。换一本长一点的。')
@@ -97,6 +127,17 @@ try {
     })
     await page.waitForTimeout(400)
   }
+
+  /* 滚轮事件落在「鼠标所在的那个元素」上。不把鼠标挪到阅读区里，
+     事件就全打在顶部栏上，阅读区收不到 wheel，一条断言都不会动——
+     这不是功能坏了，是测的位置不对。 */
+  const readerBox = await page.locator('.reader').boundingBox()
+  if (!readerBox) {
+    console.error('✗ 找不到阅读区，无法投递滚轮事件。')
+    process.exit(2)
+  }
+  await page.mouse.move(readerBox.x + readerBox.width / 2, readerBox.y + readerBox.height / 2)
+  await page.waitForTimeout(200)
 
   await reset()
   await expect('鼠标拨一格', 1, () => gesture(120, 1))

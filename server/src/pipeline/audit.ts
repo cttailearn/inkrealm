@@ -34,6 +34,7 @@ import type {
   Scene,
   WorldBible,
 } from '../../../shared/types.ts'
+import { CONDITION_ALIASES } from '../game/conditions.ts'
 
 /** 规则版本：任何一条判定改了就把这个数字 +1，旧报告随之作废。 */
 export const AUDIT_RULES = 1
@@ -305,15 +306,37 @@ export function auditBlueprint(blueprint: Blueprint, bible?: WorldBible): AuditR
           where,
         )
       }
-      /* 段内选择点里 to 等于本场 id 是合法的（「读完这一场再选」），只有章末分支算自环 */
-      if (!checkpoint && branch.to === scene.id) {
-        push(
-          'self-loop',
-          'warn',
-          `${from}指向本场自己，玩家选它只会原地打转。`,
-          '把 to 改成别的场景；如果只是想「读完这一场再选」，把它放进段内选择点里——那里 to 等于本场 id 是合法的。',
-          where,
-        )
+      /*
+       * 段内选择点里 to 等于本场 id 通常是合法的（「读完这一段再选」）——
+       * 但有一个例外：选择点压在本场**最后一段**上时，本场已经读完了，
+       * 它和章末选项站在同一个位置，「留在本场」只会推一个空游标出去，
+       * 屏幕上不出现新字、同一批选项原样再来一遍。这种和章末自环一样要报。
+       *
+       * 最后一场是唯一的例外：那儿的正文读到末尾就直接收尾了，
+       * 这些选项玩家一次都点不到（结局先弹出来）。作者改不了，也不该改——
+       * 所以只留一句提醒，别让它混进「建议修」里催人。
+       */
+      const atSceneEnd = Boolean(checkpoint && checkpoint.para >= scene.passage.length - 1)
+      if ((!checkpoint || atSceneEnd) && branch.to === scene.id) {
+        if (isLast) {
+          push(
+            'self-loop',
+            'info',
+            `${from}指向本场自己。它就在收尾处——玩家读到这一场末尾就直接拿到结局了，这条选项其实点不到。`,
+            '不用改：留在原处不会让人卡住。若想让它真的算一次抉择，得在它后面再补一场正文，让它不站在末段上。',
+            where,
+          )
+        } else {
+          push(
+            'self-loop',
+            'warn',
+            checkpoint
+              ? `${from}指向本场自己，而这个选择点已经在本场最后一段上——本场没有下一段可读了，玩家选它只会原地打转。`
+              : `${from}指向本场自己，玩家选它只会原地打转。`,
+            '把 to 改成别的场景；如果只是想「读完这一场再选」，把它放进段内选择点里——那里 to 等于本场 id 是合法的（前提是后面还有段落没读）。',
+            where,
+          )
+        }
       }
       if (branch.kind === 'secret' && !hasGate(branch.requires)) {
         push(
@@ -431,6 +454,215 @@ export function auditBlueprint(blueprint: Blueprint, bible?: WorldBible): AuditR
         { sceneId: scene.id, sceneIndex: index },
       )
     })
+  }
+
+  /* ───────────── 结局 ───────────── */
+
+  /*
+   * 结局长着一个 condition 字段，但那是人话，不是判据。
+   * 真正的问题在于：条件里提到的那些名字，全书有没有被写过一次？
+   * 「赵玉琪好感度 >= 60」写在一个一条 relations 都没加过的书里，
+   * 这个结局就永远不会照条件发生——玩家打出来的永远是别的结局。
+   * 这类问题在编译期就该暴露，而不是等玩到最后一页才觉得不对。
+   */
+  const writtenFlags = new Set<string>()
+  const writtenClocks = new Set<string>()
+  const writtenRelations = new Set<string>()
+  const writtenStats = new Set<string>()
+  const collectWrites = (delta: Branch['effects']): void => {
+    if (!delta) return
+    for (const k of Object.keys(delta.flags ?? {})) writtenFlags.add(k)
+    for (const k of Object.keys(delta.clocks ?? {})) writtenClocks.add(k)
+    for (const k of Object.keys(delta.relations ?? {})) writtenRelations.add(k)
+    for (const k of Object.keys(delta.stats ?? {})) writtenStats.add(k)
+  }
+  for (const scene of scenes) {
+    for (const b of scene.branches ?? []) {
+      collectWrites(b.effects)
+      collectWrites(b.failEffects)
+    }
+    for (const cp of scene.checkpoints ?? []) {
+      for (const b of cp.branches ?? []) {
+        collectWrites(b.effects)
+        collectWrites(b.failEffects)
+      }
+    }
+  }
+  const clockKeys = new Set((blueprint.systems?.clocks ?? []).map((c) => c.key))
+
+  /* 人名 → 人物 id：结局条件写的是「赵玉琪好感度」，分支效果记的是 relations.char_2，
+     不建这张表就永远对不上，会误报成「没人写过」。 */
+  const nameToId = new Map<string, string>()
+  for (const c of bible?.characters ?? []) {
+    if (!c?.id) continue
+    for (const n of [c.name, ...(c.aliases ?? [])]) if (n) nameToId.set(n, c.id)
+  }
+  /** 把「赵玉琪」这种写法解析成 relations 表里真正用的键；解析不出来就原样返回。 */
+  const resolveRelKey = (who: string): string => {
+    if (writtenRelations.has(who)) return who
+    const byName = nameToId.get(who)
+    if (byName && writtenRelations.has(byName)) return byName
+    /* 别名/简称：找关系表里包含这个字的那个键 */
+    const fuzzy = [...writtenRelations].find((k) => k.includes(who) || (byName ? k.includes(byName) : false))
+    return fuzzy ?? who
+  }
+
+  /**
+   * 条件里提到、但全书从没被写过的字段。空数组表示这个结局至少是被写过的世界能走到的。
+   */
+  const neverWritten = (condition: string): string[] => {
+    const out: string[] = []
+    /* relations.x 与「某某好感度」 */
+    for (const m of condition.matchAll(/relations\.([^\s&|,，。]+)/g)) {
+      const key = resolveRelKey(m[1]!)
+      if (!writtenRelations.has(key)) out.push(`relations.${m[1]}`)
+    }
+    for (const m of condition.matchAll(/([\u4e00-\u9fa5]{2,4})(?:好感度|好感|关系)/g)) {
+      const who = m[1]!
+      const key = resolveRelKey(who)
+      if (!writtenRelations.has(key)) out.push(`${who}好感度`)
+    }
+    /* flags.x：同一个量被写成两个名字时（flags.exposed / clocks.expose），
+       别因为名字不同就判成「没人写过」 */
+    for (const m of condition.matchAll(/flags\.([A-Za-z_][\w]*)/g)) {
+      const key = m[1]!
+      if (writtenFlags.has(key) || writtenClocks.has(key)) continue
+      const alias = CONDITION_ALIASES[key] ?? []
+      if (alias.some((a) => writtenFlags.has(a) || writtenClocks.has(a))) continue
+      out.push(`flags.${key}`)
+    }
+    /* 裸属性键：既不是属性也不是时钟，也不是认识的那几个表 */
+    for (const m of condition.matchAll(/(?:^|[^.\w])([A-Za-z_][\w]*)\s*(?:>=|<=|==|!=|>|<)/g)) {
+      const name = m[1]!
+      if (['flags', 'clocks', 'relations', 'stats', 'true', 'false'].includes(name)) continue
+      if (!writtenStats.has(name) && !clockKeys.has(name) && (blueprint.systems?.stats ?? []).every((s) => s.key !== name)) {
+        out.push(name)
+      }
+    }
+    return [...new Set(out)]
+  }
+
+  /*
+   * 光有「有人写」还不够，还要看**加起来够不够**。
+   * 关系账本里每一笔最多 3，全书八百条分支加起来也许刚够 60；
+   * 但如果一百条分支加起来才 12，那「>= 60」这个结局仍然是画出来的饼。
+   * 这里按上限估一遍：把同一张表里同一把键的正增量全加起来，跟门槛比一比。
+   */
+  const reach = new Map<string, number>()
+  const tally = (delta: Branch['effects'], positiveOnly: boolean): void => {
+    if (!delta) return
+    for (const [k, v] of Object.entries(delta.relations ?? {})) {
+      const n = Number(v)
+      if (!Number.isFinite(n)) continue
+      if (positiveOnly && n <= 0) continue
+      reach.set(`relations.${k}`, (reach.get(`relations.${k}`) ?? 0) + n)
+    }
+    for (const [k, v] of Object.entries(delta.stats ?? {})) {
+      const n = Number(v)
+      if (!Number.isFinite(n)) continue
+      if (positiveOnly && n <= 0) continue
+      reach.set(`stats.${k}`, (reach.get(`stats.${k}`) ?? 0) + n)
+    }
+  }
+  for (const scene of scenes) {
+    for (const b of scene.branches ?? []) {
+      tally(b.effects, true)
+      tally(b.failEffects, true)
+    }
+    for (const cp of scene.checkpoints ?? []) {
+      for (const b of cp.branches ?? []) {
+        tally(b.effects, true)
+        tally(b.failEffects, true)
+      }
+    }
+  }
+
+  /** 条件里对某个量要求的下限，够不够全书加起来写出来。够不到就返回那句说明。 */
+  const outOfReach = (condition: string): string[] => {
+    const out: string[] = []
+    for (const m of condition.matchAll(/([A-Za-z_][\w.]*)\s*>=\s*(\d+(?:\.\d+)?)/g)) {
+      const key = m[1]!
+      const need = Number(m[2])
+      const have = reach.get(key) ?? (writtenStats.has(key) ? reach.get(`stats.${key}`) : undefined)
+      if (have === undefined) continue
+      if (have < need) out.push(`${key} 全书最多只能加到 ${have}，条件却要求 >= ${need}`)
+    }
+    /* 「赵玉琪好感度 >= 60」这种人话 */
+    for (const m of condition.matchAll(/([\u4e00-\u9fa5]{2,4})(?:好感度|好感)\s*>=?\s*(\d+)/g)) {
+      const who = m[1]!
+      const need = Number(m[2])
+      const entry = [...reach.entries()].find(([k]) => k.startsWith('relations.') && k.includes(who))
+      if (!entry) continue
+      if (entry[1] < need) out.push(`${who}的好感度全书最多只能加到 ${entry[1]}，条件却要求 >= ${need}`)
+    }
+    return out
+  }
+
+  /*
+   * 「这个量没人写」最容易让人一头雾水：作者看到 `flags.zhengbin_grudge` 会想
+   * 「我明明写过郑斌这条线啊」。所以顺手从书里已经记账的名字里挑几个最像的，
+   * 直接摆在报告里——多数时候是同一个概念换了名字（grudge / provoked / humiliated），
+   * 作者看一眼就知道该把条件改成哪个，或者该在哪条分支上补一笔。
+   */
+  const namePool = (): string[] => {
+    const out = new Set<string>()
+    for (const k of writtenFlags) out.add(k)
+    for (const k of writtenClocks) out.add(k)
+    for (const k of writtenRelations) out.add(k)
+    for (const k of writtenStats) out.add(k)
+    return [...out]
+  }
+  const tokensOf = (s: string): Set<string> =>
+    new Set(
+      s
+        .toLowerCase()
+        .split(/[_\-.\s]+|(?=[\u4e00-\u9fa5])/u)
+        .filter((t) => t.length > 1),
+    )
+  const nearbyHint = (missing: string[]): string => {
+    const pool = namePool()
+    const hints: string[] = []
+    for (const name of missing) {
+      const bare = name.replace(/^(flags|clocks|relations|stats)\./, '').replace(/好感度$/, '')
+      const want = tokensOf(bare)
+      if (!want.size) continue
+      const scored = pool
+        .map((cand) => {
+          const have = tokensOf(cand.replace(/^(flags|clocks|relations|stats)\./, ''))
+          let hit = 0
+          for (const t of want) if (have.has(t)) hit += 1
+          return { cand, hit }
+        })
+        .filter((r) => r.hit > 0)
+        .sort((a, b) => b.hit - a.hit)
+        .slice(0, 3)
+        .map((r) => r.cand.replace(/^(flags|clocks|relations|stats)\./, ''))
+      if (scored.length) hints.push(`「${bare}」——书里最接近的是 ${scored.join('、')}`)
+    }
+    return hints.length ? `书里记账过的相近名字：${hints.join('；')}。可能是同一个意思换了个写法，把条件改成它就行。` : ''
+  }
+
+  for (const ending of blueprint.endings ?? []) {
+    const missing = neverWritten(ending.condition ?? '')
+    /* 只对真正的技术引用报警：条件全是大白话（「走完终幕」）时 missing 为空，不吵 */
+    if (missing.length) {
+      push(
+        'ending-unreachable',
+        'warn',
+        `结局「${ending.title || ending.id}」的条件写着「${ending.condition}」，但全书没有任何一条分支写过 ${missing.join('、')}——这个结局不会照条件发生。${nearbyHint(missing)}`,
+        `在合适的分支 effects 里补上 ${missing.map((m) => (m.includes('好感度') ? 'relations.{人物id}: 数值' : m)).join('、')}，或把这个结局的条件改成书里真的有人在维护的量。`,
+      )
+      continue
+    }
+    const short = outOfReach(ending.condition ?? '')
+    if (short.length) {
+      push(
+        'ending-unreachable',
+        'warn',
+        `结局「${ending.title || ending.id}」的条件够不着：${short.join('；')}。`,
+        '把门槛降到全书加得出来的数，或给通向这个结局的那几条分支加大 effects——否则玩家打不到这个结局。',
+      )
+    }
   }
 
   /* ───────────── 幕 ───────────── */

@@ -269,7 +269,11 @@ try {
   const resumed = await json(`/api/projects/${project.id}/sessions/${session.id}`)
   ok(resumed.session.turns.length === turnsBefore, `老存档还在（${resumed.session.turns.length} 回合）`)
   const current = second.blueprint.scenes.find((s) => s.id === resumed.session.state.sceneId)
-  const nextPick = current?.branches.find((b) => b.kind === 'canon' && b.to !== current.id) ?? current?.branches[0]
+  /* 存档可能正停在某个段内选择点上：那时候当前可选的不是章末那几条，
+     而是那个选择点自己的分支。挑错了会被服务端一句「这个选项已经不在当前场景里了」挡回来。 */
+  const cpId = resumed.session.state.checkpointId
+  const liveBranches = (cpId ? (current?.checkpoints ?? []).find((c) => c.id === cpId)?.branches : null) ?? current?.branches ?? []
+  const nextPick = liveBranches.find((b) => b.kind === 'canon') ?? liveBranches.find((b) => !b.requires) ?? liveBranches[0]
   if (nextPick) {
     const res = await json(`/api/projects/${project.id}/sessions/${session.id}/turn`, {
       method: 'POST',

@@ -105,13 +105,17 @@ test('splitScript：引号里的句子变成台词，说话人认得出', () => 
   assert.ok(joined.includes(line.text))
 })
 
-test('splitScript：主角说话显示成「你」', () => {
+test('splitScript：主角的台词标成本人，但不写死「你」', () => {
+  /* 玩家可以扮演书中任何一个人，所以分镜层只记「这是谁」，
+     「你」是渲染时按当前存档的主角换算出来的——同一份分镜要能被所有主角复用。 */
   const scene = sceneOf()
   scene.passage = ['沈砚说：「船还没走。」']
   const beats = splitScript(scene, chars)
   const line = beats.find((b) => b.kind === 'dialogue')
   assert.ok(line)
-  assert.equal(line.who, '你')
+  assert.equal(line.characterId, 'char_1')
+  assert.equal(line.who, '沈砚')
+  assert.notEqual(line.who, '你', '「你」不能进数据：换个人扮演，这一句就成了别人说的')
 })
 
 test('splitScript：认不出说话人就不标，绝不标错人', () => {

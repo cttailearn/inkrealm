@@ -26,7 +26,12 @@
     "check:extend": "node scripts/extend-check.mjs",
     "check:shelf": "node scripts/shelf-check.mjs",
     "check:wheel": "node scripts/wheel-check.mjs && node scripts/wheel-gesture-check.mjs",
-    "check:read": "node scripts/read-check.mjs"
+    "check:read": "node scripts/read-check.mjs",
+    "check:play": "node scripts/playthrough.mjs",
+    "check:fuzz": "node scripts/fuzz-check.mjs",
+    "check:compile": "node scripts/compile-status.mjs",
+    "check:resume": "node scripts/resume-check.mjs",
+    "verify": "node scripts/verify-all.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

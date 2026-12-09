@@ -19,7 +19,8 @@ import { askJsonShrink, isTruncation, RoleError, budgetTimeoutMs, isTransientMes
 import { resolveProfile, saveProfile, deleteProfile } from '../src/llm/profiles.ts'
 import { classifyFailure } from '../src/pipeline/failure.ts'
 import { checkpointSteps, fingerprintOf, newCheckpoint } from '../src/pipeline/checkpoint.ts'
-import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch } from '../src/game/engine.ts'
+import { initState, roll, applyDelta, checkEnding, MAX_TURNS, branchChoices, requirementGap, findBranch, turnBudget } from '../src/game/engine.ts'
+import { evaluateCondition } from '../src/game/conditions.ts'
 import { viewScene, applyVariant, conditionOk, conditionLabel } from '../src/pipeline/variants.ts'
 import { coerceVariants, conditionKnown } from '../src/pipeline/variant-design.ts'
 
@@ -362,6 +363,54 @@ test('checkEnding：坏结局在时钟满时触发，60 回合后强制收束', 
   assert.ok(checkEnding(blueprint as never, late))
 })
 
+test('checkEnding：回合耗尽只算「到此为止」，不能冒充别的基调的结局', () => {
+  /* 回归：曾经写成 endings.find(e => e.kind === 'neutral') ?? endings[0]，
+     于是没有 neutral 结局的书，回合一到就报「走完终幕、通关」——把没收尾说成收了尾。 */
+  const { bible, blueprint } = tinyWorld()
+  const book = {
+    ...(blueprint as never as Record<string, unknown>),
+    endings: [{ id: 'ending_face', title: '脸面赎回来了', kind: 'good', condition: '满足条件', epilogue: '你赢了。' }],
+  }
+  const late = { ...initState(bible as never, blueprint as never), turn: MAX_TURNS }
+  const hit = checkEnding(book as never, late)
+  assert.ok(hit, '回合耗尽仍应给出一个收尾')
+  assert.equal(hit!.ending.kind, 'neutral', '回合耗尽是中性收尾，不是通关')
+  assert.notEqual(hit!.ending.id, 'ending_face', '不能拿好结局顶替')
+})
+
+test('checkEnding：真有 neutral 结局时，通关与耗尽各归各的', () => {
+  const { bible, blueprint } = tinyWorld()
+  const book = {
+    ...(blueprint as never as Record<string, unknown>),
+    endings: [
+      { id: 'ending_good', title: '走到最后', kind: 'good', condition: '走完终幕', epilogue: '你走到了最后。' },
+      { id: 'ending_neutral', title: '到此为止', kind: 'neutral', condition: '没走完', epilogue: '故事停在这里。' },
+    ],
+  }
+  const late = { ...initState(bible as never, blueprint as never), turn: MAX_TURNS }
+  assert.equal(checkEnding(book as never, late)!.ending.id, 'ending_neutral')
+})
+
+test('turnBudget：书越长，给的回合越多，绝不少于设置值', () => {
+  const { blueprint } = tinyWorld()
+  const base = blueprint as never as Record<string, unknown>
+  const withScenes = (n: number) => ({ ...base, scenes: Array.from({ length: n }, (_, i) => ({ id: `s${i}` })) })
+  assert.equal(turnBudget(withScenes(10) as never, 240), 240, '小书按设置值给')
+  assert.equal(turnBudget(withScenes(100) as never, 240), 300, '100 场至少 300 回合：一场三回合才走得完')
+  assert.equal(turnBudget(withScenes(10) as never, 900), 900, '设置得更大就照设置来')
+  assert.ok(turnBudget(withScenes(100) as never, 240) > 240, '不能被固定值掐断在结局之前')
+})
+
+test('checkEnding：回合耗尽按篇幅算，而不是按写死的 240', () => {
+  const { bible, blueprint } = tinyWorld()
+  const base = blueprint as never as Record<string, unknown>
+  /* 一本 100 场的书，第 250 回合还不该收尾——离终点可能只差一两场 */
+  const book = { ...base, scenes: Array.from({ length: 100 }, (_, i) => ({ id: `s${i}` })) }
+  const state = { ...initState(bible as never, blueprint as never), turn: 250, sceneId: 'nope' }
+  assert.equal(checkEnding(book as never, state), null, '250 回合对 100 场的书还早')
+  assert.ok(checkEnding(book as never, { ...state, turn: 300 }), '真到预算了才收尾')
+})
+
 /* ───────────── AVG：分支与原典 ───────────── */
 
 test('branchChoices：分支变成选项，条件不足时锁定并说明理由', () => {
@@ -649,11 +698,138 @@ test('checkEnding：半本书走到最后一场只「暂停」，不判通关', 
   const state = initState(bible as never, blueprint as never)
   state.sceneId = 's2'
   state.turn = 10
+  /* 光「走进最后一场」不算完，还要把这一场读完 */
+  state.cursor = blueprint.scenes[1]!.passage.length
   assert.equal(checkEnding(blueprint as never, state), null, '还有 3 章没编，不该收尾')
 
   /* 全书都编完了：同样位置就该给结局 */
   ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
   assert.notEqual(checkEnding(blueprint as never, state), null)
+})
+
+test('checkEnding：踏进终幕但还没读完，不算通关', () => {
+  const { bible, blueprint } = tinyWorld()
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
+  const state = initState(bible as never, blueprint as never)
+  const last = blueprint.scenes[blueprint.scenes.length - 1]!
+  state.sceneId = last.id
+  state.turn = 10
+  state.cursor = 0
+  assert.equal(checkEnding(blueprint as never, state), null, '刚进场就说通关，等于把剩下的原文扣下了')
+
+  state.cursor = last.passage.length
+  assert.notEqual(checkEnding(blueprint as never, state), null, '读完了才算走到最后')
+})
+
+/* ───────────────────── 结局条件求值 ───────────────────── */
+
+test('evaluateCondition：认得模型写的那种人话', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  state.stats = { ...state.stats, guile: 15, insight: 9, vigor: 12 }
+  state.clocks = { ...state.clocks, danger: 2, expose: 0 }
+  state.flags = { exposed: false, secret_leaked: true }
+  const bp = bible.characters as never
+
+  assert.equal(evaluateCondition('guile >= 13 且 danger <= 2 且 expose <= 1', state, bp), true)
+  assert.equal(evaluateCondition('expose >= 4', state, bp), false)
+  assert.equal(evaluateCondition('clocks.danger >= 8 或 flags.exposed == true', state, bp), false)
+  assert.equal(evaluateCondition('danger >= 2 && expose <= 0', state, bp), true)
+  assert.equal(evaluateCondition('guile > 15', state, bp), false)
+  assert.equal(evaluateCondition('guile >= 15', state, bp), true, '边界值算满足')
+})
+
+test('evaluateCondition：认不出来的名字算「不知道」，不当成满足', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  state.stats = { ...state.stats, guile: 15 }
+  const bp = bible.characters as never
+
+  assert.equal(evaluateCondition('unknown_name >= 3', state, bp), 'unknown')
+  assert.equal(evaluateCondition('guile >= 13 且 unknown_name <= 1', state, bp), 'unknown', '有一半不知道，整句就不知道')
+  assert.equal(evaluateCondition('unknown_name >= 3 或 guile >= 13', state, bp), true, '另一半已经足够判真')
+  assert.equal(evaluateCondition('无', state, bp), true, '「无」就是没有条件')
+  assert.equal(evaluateCondition('', state, bp), 'unknown')
+})
+
+test('evaluateCondition：布尔比较与取反', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  state.flags = { exposed: false, answered: true }
+  const bp = bible.characters as never
+  assert.equal(evaluateCondition('flags.exposed == false', state, bp), true)
+  assert.equal(evaluateCondition('flags.exposed == true', state, bp), false)
+  assert.equal(evaluateCondition('flags.answered == true', state, bp), true)
+  assert.equal(evaluateCondition('flags.answered != true', state, bp), false)
+  assert.equal(evaluateCondition('!flags.exposed', state, bp), true, '取反也认')
+})
+
+test('evaluateCondition：模型把它当 JS 写，三个等号也认', () => {
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  state.flags = { replied: true, leaked: true, hid: false }
+  const bp = bible.characters as never
+  /* 模型很爱写 `===`：不认的话，这类结局条件会永远判成「不知道」，
+     然后被兜底当成「作者就是这么想的」发下去——最坏的情况是发错结局。 */
+  assert.equal(evaluateCondition('flags.replied === true 且 flags.leaked === true', state, bp), true)
+  assert.equal(evaluateCondition('flags.hid === true', state, bp), false)
+  assert.equal(evaluateCondition('flags.hid !== true', state, bp), true)
+  assert.equal(evaluateCondition('flags.replied===true&&flags.hid===false', state, bp), true)
+})
+
+test('checkEnding：条件不成立的结局不会被发下来', () => {
+  const { bible, blueprint } = tinyWorld()
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
+  /* 书里只有一个 bad 结局，条件是「露馅 >= 4」 */
+  ;(blueprint as never as { endings: unknown }).endings = [
+    { id: 'ending_exposed', title: '露馅的那一夜', kind: 'bad', condition: 'expose >= 4', epilogue: '所有人都知道了。' },
+  ]
+  const state = initState(bible as never, blueprint as never)
+  const last = blueprint.scenes[blueprint.scenes.length - 1]!
+  state.sceneId = last.id
+  state.cursor = last.passage.length
+  state.turn = 10
+  state.clocks = { ...state.clocks, expose: 0 }
+
+  const hit = checkEnding(blueprint as never, state)!
+  assert.ok(hit, '该收尾还是要收尾')
+  assert.notEqual(hit.ending.id, 'ending_exposed', 'expose=0 不能拿到「露馅的那一夜」')
+  assert.ok(hit.ending.id.startsWith('ending_'), '给出的是老实合成的结局')
+})
+
+test('checkEnding：条件是人话、判断不了时，仍按书里写的那个结局收尾', () => {
+  /* 「没走完」这种条件求值器认不出来，但那是作者写的判据，不该因此换成合成结局 */
+  const { bible, blueprint } = tinyWorld()
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
+  ;(blueprint as never as { endings: unknown }).endings = [
+    { id: 'ending_face', title: '脸面赎回来了', kind: 'good', condition: 'guile >= 13', epilogue: '你把脸面挣回来了。' },
+    { id: 'ending_neutral', title: '到此为止', kind: 'neutral', condition: '没走完', epilogue: '故事停在这里。' },
+  ]
+  const state = initState(bible as never, blueprint as never)
+  state.turn = MAX_TURNS
+  state.sceneId = 'nope'
+  const hit = checkEnding(blueprint as never, state)!
+  assert.equal(hit.ending.id, 'ending_neutral', '认不出来的条件不该让结局消失')
+})
+
+test('checkEnding：条件真的成立时才发那个结局', () => {
+  const { bible, blueprint } = tinyWorld()
+  ;(blueprint as never as { coverage: unknown }).coverage = { from: 1, to: 5, total: 5 }
+  ;(blueprint as never as { endings: unknown }).endings = [
+    { id: 'ending_face', title: '脸面赎回来了', kind: 'good', condition: 'guile >= 13 且 expose <= 1', epilogue: '你把脸面挣回来了。' },
+  ]
+  const state = initState(bible as never, blueprint as never)
+  const last = blueprint.scenes[blueprint.scenes.length - 1]!
+  state.sceneId = last.id
+  state.cursor = last.passage.length
+  state.turn = 10
+  state.stats = { ...state.stats, guile: 15 }
+  state.clocks = { ...state.clocks, expose: 0 }
+
+  assert.equal(checkEnding(blueprint as never, state)!.ending.id, 'ending_face')
+
+  state.clocks = { ...state.clocks, expose: 3 }
+  assert.notEqual(checkEnding(blueprint as never, state)!.ending.id, 'ending_face', 'expose 超了就不该是这个结局')
 })
 
 /* ───────────────────────── 编译失败分类 ───────────────────────── */
@@ -709,6 +885,20 @@ test('checkpointSteps：只报已经存下来的步骤', () => {
   assert.deepEqual(checkpointSteps(cp), ['tone'])
   cp.cast = [{ id: 'c1', name: '沈砚' } as never]
   assert.deepEqual(checkpointSteps(cp), ['tone', 'cast'])
+})
+
+test('checkpoint：逐场选项也进断点，重来时不必重写几百场', () => {
+  const cp = newCheckpoint('fp', 100)
+  /* 新断点里没有下面的场次：逐场结果没写就是没有，不能说成「已经写好了」 */
+  assert.deepEqual(checkpointSteps(cp), [])
+  cp.branches = {
+    sc_1: [{ id: 'b1', text: '往雾里去', intent: '追', kind: 'canon', to: 'sc_2', by: 'levelwright' } as never],
+    sc_2: [],
+  }
+  /* 空的场次列表也算「处理过了」——模型写不出来时存的是合成的出口，不清空就会反复问同一个问题 */
+  assert.equal(Object.keys(cp.branches).length, 2)
+  /* 逐场断点不影响「已经编好哪几步」的判断：它属于 options 这一步内部的进度 */
+  assert.deepEqual(checkpointSteps(cp), [])
 })
 
 /* ───────────────────────── 截断：改小问题再问 ───────────────────────── */
@@ -1187,6 +1377,67 @@ test('auditBlueprint：两条原典分支会让主线分裂，只报警不拦', 
   assert.equal(report.issues.filter((i) => i.severity === 'error').length, 0)
 })
 
+test('auditBlueprint：结局的条件没人写，这个结局就永远打不出来', () => {
+  const w = tinyWorld()
+  w.blueprint.endings = [
+    {
+      id: 'ending_yanceng',
+      title: '烟总其人',
+      kind: 'good' as const,
+      condition: 'flags.exposed == false 且 赵玉琪好感度 >= 60',
+      epilogue: '她终于认出了你。',
+    },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'ending-unreachable')
+  assert.ok(issue, '该报出来')
+  assert.equal(issue!.severity, 'warn', '不拦成书，但要提醒')
+  assert.match(issue!.message, /exposed|好感度/, '要说清是哪几个名字')
+})
+
+test('auditBlueprint：条件里写的量真有人在维护，就不吵', () => {
+  const w = tinyWorld()
+  w.blueprint.scenes[0]!.branches[0]!.effects = { flags: { exposed: false }, clocks: { danger: 2 } }
+  w.blueprint.endings = [
+    { id: 'e1', title: '走得干净', kind: 'good' as const, condition: 'flags.exposed == false 且 danger <= 3', epilogue: '没人知道。' },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  assert.equal(report.issues.filter((i) => i.code === 'ending-unreachable').length, 0, '有人在写的量不该报警')
+})
+
+test('auditBlueprint：条件是大白话（没有引用任何量）时不报警', () => {
+  const w = tinyWorld()
+  w.blueprint.endings = [{ id: 'e1', title: '走到最后', kind: 'good' as const, condition: '走完终幕', epilogue: '你走到了最后。' }]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  assert.equal(report.issues.filter((i) => i.code === 'ending-unreachable').length, 0)
+})
+
+test('auditBlueprint：门槛高过全书加得出来的数，也报出来', () => {
+  const w = tinyWorld()
+  /* 全书只给徐婆婆记了一笔 +2，条件却要 >= 60 */
+  w.blueprint.scenes[0]!.branches[0]!.effects = { relations: { char_2: 2 } }
+  w.blueprint.endings = [
+    { id: 'e1', title: '她终于点头', kind: 'good' as const, condition: 'relations.char_2 >= 60', epilogue: '她点头了。' },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'ending-unreachable')
+  assert.ok(issue, '手段够不着门槛就该说')
+  assert.match(issue!.message, /最多只能加到 2/, '要说清最多能加到多少')
+})
+
+test('evaluateCondition：同一个概念换了个名字，也认得出是同一把尺子', () => {
+  /* 模型写结局时叫它 flags.exposed，写分支效果时叫它 clocks.expose */
+  const { bible, blueprint } = tinyWorld()
+  const state = initState(bible as never, blueprint as never)
+  state.flags = {}
+  state.clocks = { ...state.clocks, expose: 0 }
+  const bp = bible.characters as never
+  /* 精确名不存在 → 退到别名，读到 clocks.expose = 0，所以 != true 也就是没露馅 */
+  assert.equal(evaluateCondition('flags.exposed == false', state, bp), true, '别名要能把两个名字接上')
+  state.clocks = { ...state.clocks, expose: 5 }
+  assert.equal(evaluateCondition('flags.exposed == false', state, bp), false)
+})
+
 test('auditBlueprint：走不到的场景会被指出来', () => {
   const w = tinyWorld()
   w.blueprint.scenes.push({
@@ -1234,6 +1485,62 @@ test('auditBlueprint：同样的蓝图永远得到同样的结论（只有 at �
   const b = auditBlueprint(w.blueprint as never, w.bible as never)
   assert.deepEqual(a.issues, b.issues)
   assert.equal(a.rules, b.rules)
+})
+
+test('auditBlueprint：选择点压在本场最后一段上还指回本场，就是空转，要报出来', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  s1.passage = ['钟响了十七下。', '徐婆婆没有说话，只把手往袖子里收了收。']
+  s1.checkpoints = [
+    {
+      id: 'cp_tail',
+      anchor: '徐婆婆没有说话，只把手往袖子里收了收',
+      para: 1,
+      branches: [
+        { id: 'cp_tail_a', text: '出声替她辩一句', intent: '护人', kind: 'side' as const, to: 's1' },
+        { id: 'cp_tail_b', text: '不接话，等门口那人进来', intent: '观望', kind: 'canon' as const, to: 's2' },
+      ],
+    },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'self-loop')
+  assert.ok(issue, '压在本场末尾的选择点自环，和章末自环是同一个毛病')
+  assert.equal(issue!.checkpointId, 'cp_tail')
+  assert.equal(issue!.branchId, 'cp_tail_a')
+})
+
+test('auditBlueprint：后面还有段落可读的选择点，指回本场不算毛病', () => {
+  const w = tinyWorld()
+  const s1 = w.blueprint.scenes[0]!
+  s1.checkpoints = [
+    {
+      id: 'cp_mid',
+      anchor: '钟响了十七下',
+      para: 0,
+      branches: [{ id: 'cp_mid_a', text: '接着往下读', intent: '继续', kind: 'canon' as const, to: 's1' }],
+    },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  assert.equal(report.issues.find((i) => i.code === 'self-loop'), undefined, '后面还有段可读，这不是空转')
+})
+
+test('auditBlueprint：最后一场里的自环只提醒，不催人改——那里点不到', () => {
+  const w = tinyWorld()
+  /* 最后一场读完就收尾了：结局先弹出来，这些选项玩家一次都点不到。
+     作者改不动、也不该被催着改，所以只给 info。 */
+  const last = w.blueprint.scenes[1]!
+  last.checkpoints = [
+    {
+      id: 'cp_last',
+      anchor: '船已经离岸',
+      para: 0,
+      branches: [{ id: 'cp_last_a', text: '再回头看一眼岸', intent: '留恋', kind: 'side' as const, to: last.id }],
+    },
+  ]
+  const report = auditBlueprint(w.blueprint as never, w.bible as never)
+  const issue = report.issues.find((i) => i.code === 'self-loop')
+  assert.ok(issue, '还是要说一声')
+  assert.equal(issue!.severity, 'info', '但不能算「建议修」——玩家点不到，也没什么可修的')
 })
 
 /* ───────────── 逐场选项趟 ───────────── */
@@ -1528,4 +1835,51 @@ test('readOn：一口气读到下一个段内选择点，不消耗回合、不�
   assert.equal(first.passage.length, 2)
   assert.equal(first.remaining, 2)
   assert.equal(first.checkpoint?.id, 'cp_1')
+})
+
+test('readOn：把终幕读到末尾的那一口就是结局，不能留一屏空白让人干点', () => {
+  const w = tinyWorld()
+  const last = w.blueprint.scenes[w.blueprint.scenes.length - 1]!
+  last.passage = ['最后一页。', '灯灭了。']
+  /* 站在终幕倒数第二段：再读一口就读完了 */
+  const session = {
+    id: 'sess_4',
+    projectId: 'p1',
+    state: { ...initState(w.bible as never, w.blueprint as never), sceneId: last.id, cursor: 1, turn: 9, visitedScenes: [last.id] },
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const res = readOn({ session: session as never, bible: w.bible as never, blueprint: w.blueprint as never })
+  assert.equal(res.remaining, 0, '这一口读完，本场不剩段落')
+  assert.ok(res.ending, '读完了就该收尾，而不是让玩家对着空屏点一个原地打转的选项')
+  assert.equal(res.choices.length, 0, '已经有结局了，就别再发选项')
+  assert.equal(session.state.endingId, res.ending!.id, '结局要落进存档，刷新页面也还在')
+})
+
+test('readOn：还没读完的中间那一口不会提前收尾', () => {
+  const w = tinyWorld()
+  const last = w.blueprint.scenes[w.blueprint.scenes.length - 1]!
+  last.passage = ['第一页。', '第二页。', '第三页。']
+  /* 中间插一个段内选择点：这样「读一口」才可能停在半路，而不是一口气读到尾 */
+  ;(last as { checkpoints?: Checkpoint[] }).checkpoints = [
+    {
+      id: 'cp_last_1',
+      anchor: '第一页',
+      para: 0,
+      branches: [{ id: 'cpb_last_1', text: '继续', intent: '', kind: 'canon' as const, to: last.id }],
+    },
+  ]
+  const session = {
+    id: 'sess_5',
+    projectId: 'p1',
+    state: { ...initState(w.bible as never, w.blueprint as never), sceneId: last.id, cursor: 0, turn: 9, visitedScenes: [last.id] },
+    turns: [],
+    createdAt: '',
+    updatedAt: '',
+  }
+  const res = readOn({ session: session as never, bible: w.bible as never, blueprint: w.blueprint as never })
+  assert.equal(res.ending, undefined, '才读了三分之一，故事没到收尾的时候')
+  assert.ok(res.passage.length > 0)
+  assert.ok(res.remaining > 0, '后面还有段落没读')
 })

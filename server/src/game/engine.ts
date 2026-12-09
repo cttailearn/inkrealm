@@ -28,6 +28,8 @@ import type {
 } from '../../../shared/types.ts'
 import { talentSummary } from '../../../shared/types.ts'
 import { clamp, seeded } from '../util/misc.ts'
+import { evaluateCondition } from './conditions.ts'
+import type { RosterChar } from './conditions.ts'
 
 /** 人物卡上的四维 → 玩法数值。角色卡写的是汉语，玩法用英文 key。 */
 const STAT_MAP: Record<string, string> = { 武略: 'vigor', 心性: 'will', 识见: 'insight', 机变: 'guile' }
@@ -337,7 +339,11 @@ export function applyDelta(state: GameState, delta: StateDelta, blueprint: Bluep
   }
   for (const [key, value] of Object.entries(delta.flags ?? {})) next.flags[key] = value
   for (const [key, value] of Object.entries(delta.relations ?? {})) {
-    next.relations[key] = clamp((next.relations[key] ?? 0) + value, -5, 5)
+    /* 关系是一个**累积**的量，不是单次增量的幅度。
+       以前这里按 ±5 夹，而结局条件写的是「好感度 >= 60」——60 这个数永远到不了，
+       那个结局从数学上就不可能发生。这里改成夹的是**总值**的去向（-100..100），
+       单次增量只是往里加的一笔。 */
+    next.relations[key] = clamp((next.relations[key] ?? 0) + value, -100, 100)
   }
   if (delta.agendaAdd?.length) {
     for (const item of delta.agendaAdd) if (!next.agenda.includes(item)) next.agenda.push(item)
@@ -445,11 +451,83 @@ export interface EndingHit {
   reason: string
 }
 
+/**
+ * 一局给多少回合。
+ *
+ * 回合不是按「场」烧的，是按「选择点」烧的：一场里往往有两三个段内选择点，
+ * 每个都是一回合。所以固定写死一个数，书一长就会在离结局一两场的地方把人掐断——
+ * 这不是「故事该收尾了」，是预算不够。篇幅决定下限，设置值只能往上加。
+ */
+export function turnBudget(blueprint: Blueprint, configured = MAX_TURNS): number {
+  const sceneCount = blueprint.scenes?.length ?? 0
+  /* 一场给三回合：够把这一场的段内选择点走完，再挪到下一场 */
+  const floor = Math.max(MAX_TURNS, Math.ceil(sceneCount * 3))
+  return Math.max(configured, floor)
+}
+
 /** 结局判定：数值崩盘 / 危机满 / 走到终幕 / 超时。 */
-export function checkEnding(blueprint: Blueprint, state: GameState, maxTurns = MAX_TURNS): EndingHit | null {
-  const pick = (kind: Ending['kind'], fallback: string, reason: string): EndingHit | null => {
-    const ending = blueprint.endings.find((e) => e.kind === kind) ?? blueprint.endings.find((e) => e.kind === 'neutral') ?? blueprint.endings[0]
-    return ending ? { ending, reason } : { ending: { id: 'ending_none', title: fallback, kind, condition: reason, epilogue: reason }, reason }
+export function checkEnding(
+  blueprint: Blueprint,
+  state: GameState,
+  maxTurns = MAX_TURNS,
+  roster?: RosterChar[],
+): EndingHit | null {
+  const budget = turnBudget(blueprint, maxTurns)
+
+  /** 现造一个收尾，用在「书里没有应付得了这个场面」的时候。 */
+  const synth = (kind: Ending['kind'], title: string, reason: string): EndingHit => ({
+    ending: { id: `ending_${kind}_auto`, title, kind, condition: reason, epilogue: reason },
+    reason,
+  })
+
+  /**
+   * 挑结局：条件成立的那个优先。
+   *
+   * kinds 是「这个场面下哪几种基调说得通」：数值崩盘只可能是 bad，
+   * 读完全书则哪一种都可能。
+   *
+   * 难点在「条件判断不了」（unknown）这一档，它有两种情况，必须分开处理：
+   *   a) 条件纯粹是人话（「走完终幕」「没走完」）——作者拿它当判据，
+   *      求值器看不懂是求值器的局限，**照书里写的用**；
+   *   b) 条件里有能解析的量、只是**这一次没对上**（「赵玉琪好感度 >= 60」而好感只有 1）
+   *      ——这就是不成立，绝不能把「烟总其人」发给一个没到 60 的人。
+   * 区分办法：把这个条件按「所有状态量都是 0/false」再算一遍——
+   * 只要那一遍能得出 true 或 false，说明它是可解析的（b）；两遍都是 unknown 才是（a）。
+   *
+   * 但 (a) 还得分清「真的是人话」和「写了一个全书都不存在的量」：
+   * `flags.zhengbin_grudge >= 2` 语法上完全可解析，只是这个 flag 从没被写过；
+   * 空状态下算它，还是 unknown（flag 不存在 → 解析不出值）。
+   * 这种句子里是有 `>=` 比较符的，它不是人话，是一个**永远不会成立的判据**。
+   * 所以 (a) 再收一道：句子里出现了比较符或已知表名，就不许当人话放行。
+   */
+  const looksLikeProse = (condition: string): boolean => {
+    const c = (condition ?? '').trim()
+    if (!c) return true
+    /* 有比较符，或在引用状态表，就不是大白话 */
+    if (/[<>=≥≤≠]|==|!=/.test(c)) return false
+    if (/\b(flags|clocks|relations|stats)\./.test(c)) return false
+    return true
+  }
+  const verdictOf = (e: Ending) => evaluateCondition(e.condition, state, roster)
+  const isComputable = (e: Ending): boolean => {
+    const blank: GameState = {
+      ...state,
+      stats: Object.fromEntries(Object.keys(state.stats ?? {}).map((k) => [k, 0])),
+      clocks: Object.fromEntries(Object.keys(state.clocks ?? {}).map((k) => [k, 0])),
+      relations: Object.fromEntries(Object.keys(state.relations ?? {}).map((k) => [k, 0])),
+      flags: Object.fromEntries(Object.keys(state.flags ?? {}).map((k) => [k, false])),
+    }
+    return evaluateCondition(e.condition, blank, roster) !== 'unknown'
+  }
+  const best = (kinds: Ending['kind'][], title: string, reason: string): EndingHit => {
+    const pool = blueprint.endings.filter((e) => kinds.includes(e.kind))
+    const yes = pool.find((e) => verdictOf(e) === true)
+    if (yes) return { ending: yes, reason: `${reason}（${yes.condition}）` }
+    /* a) 条件全是人话：照书里写的用 */
+    const prose = pool.find((e) => verdictOf(e) === 'unknown' && !isComputable(e) && looksLikeProse(e.condition))
+    if (prose) return { ending: prose, reason: `${reason}（按书里的条件：${prose.condition}）` }
+    /* b) 条件可解析但没满足、或压根解析不出来：给一个老实的合成结局 */
+    return synth(kinds[0] ?? 'neutral', title, reason)
   }
 
   if (state.endingId) {
@@ -457,14 +535,12 @@ export function checkEnding(blueprint: Blueprint, state: GameState, maxTurns = M
     if (found) return { ending: found, reason: '司命判定故事走到尽头' }
   }
 
-  for (const def of blueprint.systems.stats) {
-    if ((state.stats[def.key] ?? def.min) <= def.min) return pick('bad', '力竭', `${def.label}耗尽了`)
-  }
-  for (const def of blueprint.systems.clocks) {
-    if ((state.clocks[def.key] ?? 0) >= def.max) {
-      const bad = blueprint.endings.some((e) => e.kind === 'bad')
-      if (bad) return pick('bad', '危机临头', `${def.label}积累到了极限`)
-    }
+  const burnedStat = blueprint.systems.stats.find((d) => (state.stats[d.key] ?? d.min) <= d.min)
+  if (burnedStat) return best(['bad'], '力竭', `${burnedStat.label}耗尽了`)
+
+  const maxedClock = blueprint.systems.clocks.find((d) => (state.clocks[d.key] ?? 0) >= d.max)
+  if (maxedClock && blueprint.endings.some((e) => e.kind === 'bad')) {
+    return best(['bad'], '危机临头', `${maxedClock.label}积累到了极限`)
   }
 
   const lastAct = blueprint.acts[blueprint.acts.length - 1]
@@ -472,11 +548,15 @@ export function checkEnding(blueprint: Blueprint, state: GameState, maxTurns = M
     const lastScene = blueprint.scenes.filter((s) => s.actId === lastAct.id).pop()
     /* 半本书：走到末尾只是「读到这儿」，不判通关——续编之后还能接着读 */
     const partial = typeof blueprint.coverage?.total === 'number' && blueprint.coverage.to < blueprint.coverage.total
-    if (lastScene && lastScene.id === state.sceneId && state.turn >= 4 && !partial) {
-      return pick('good', '走到最后', '你走完了最后一场')
+    /* 是「读完」最后一场，不是「走进」最后一场：
+       刚踏进终幕就说通关，等于把这本书的最后几段原文扣下了。 */
+    const finished = !!lastScene && lastScene.id === state.sceneId && state.cursor >= (lastScene.passage?.length ?? 0)
+    if (lastScene && finished && state.turn >= 4 && !partial) {
+      return best(['good', 'secret', 'bad', 'neutral'], '走到最后', '你读完了最后一场')
     }
   }
-  if (state.turn >= maxTurns) return pick('neutral', '到此为止', '故事该收尾了')
+
+  if (state.turn >= budget) return best(['neutral'], '到此为止', '故事该收尾了')
   return null
 }
 

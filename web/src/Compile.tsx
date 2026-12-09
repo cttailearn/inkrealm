@@ -29,6 +29,12 @@ interface Outline {
   chapters: { index: number; title: string; chars: number }[]
 }
 
+/** 进度条上的百分比：编译把 0-100 写进 meta，读数时只做四舍五入。 */
+function pctOf(progress: number | undefined): number {
+  const raw = progress ?? 0
+  return Math.round((raw <= 1 ? raw * 100 : raw) * 10) / 10
+}
+
 const STEP_ORDER = [
   'ingest',
   'chapters',
@@ -77,6 +83,13 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
   const [limit, setLimit] = useState<number | null>(null)
   /** 选章面板：长书一上来不直接烧 token，先问「这次编到第几章」 */
   const [picking, setPicking] = useState(false)
+  /**
+   * 页面打开时这本书已经在编译（刷新回来，或另一个标签页在跑）。
+   *
+   * 这种情况不能重新发一次编译请求：服务端会拒绝，更糟的是两份编译会抢着
+   * 写同一份断点。改成盯着 meta.json 上那份进度看，编完自动切过去。
+   */
+  const [watching, setWatching] = useState(false)
 
   const logRef = useRef<HTMLDivElement>(null)
   const startedAt = useRef(0)
@@ -98,6 +111,15 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
         const rest = o.total - from
         const guess = Math.min(o.total, from + Math.max(FIRST_SLICE, Math.min(rest, FIRST_SLICE)))
         setLimit(guess)
+        /* 这个工程正在编译（刷新回来 / 另一个标签页在跑）：只看进度，别重新发起 */
+        if (p.project.status === 'compiling') {
+          setWatching(true)
+          setPicking(false)
+          started.current = true
+          startedAt.current = Date.now() - 0
+          onStage?.('running')
+          return
+        }
         /* 书不长、也不是续编：直接开跑，别让用户多点一次 */
         if (o.total <= FIRST_SLICE && mode === 'compile') {
           started.current = false
@@ -112,6 +134,38 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
       alive = false
     }
   }, [projectId, mode])
+
+  /* 「看着它编」：每 2 秒回读一次 meta，编完 / 失败就切到对应状态 */
+  useEffect(() => {
+    if (!watching) return
+    let alive = true
+    const tick = async () => {
+      try {
+        const p = await getJson<{ project: ProjectMeta }>(`/api/projects/${projectId}`)
+        if (!alive) return
+        setMeta(p.project)
+        if (p.project.status === 'ready') {
+          setWatching(false)
+          setDone(p.project)
+          onStage?.('ready')
+          onChanged()
+        } else if (p.project.status === 'error' || p.project.status === 'draft') {
+          setWatching(false)
+          setError(p.project.error ?? '编译中断了。')
+          onStage?.('error')
+          onChanged()
+        }
+      } catch {
+        /* 网络抖一下不改变事实，下一拍再读 */
+      }
+    }
+    void tick()
+    const timer = window.setInterval(() => void tick(), 2000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [watching, projectId, onChanged, onStage])
 
   useEffect(() => {
     if (started.current) return
@@ -184,15 +238,18 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
   const steps: CompileStep[] = useMemo(() => {
     const live = state?.steps ?? []
     const ids = mode === 'extend' ? EXTEND_ORDER : STEP_ORDER
-    if (live.length === 0) return fallbackSteps(ids)
-    return live
-  }, [state, mode])
+    if (live.length) return live
+    /* 没有实时事件流（刷新回来只看进度）时，用 meta 上落盘的那份步骤 */
+    if (meta?.steps?.length) return meta.steps
+    return fallbackSteps(ids)
+  }, [state, mode, meta])
 
   const progress = useMemo(() => {
     if (done) return 100
-    const raw = state?.progress ?? 0
-    return Math.round((raw <= 1 ? raw * 100 : raw) * 10) / 10
-  }, [state, done])
+    /* 实时事件优先；没有事件流就看 meta 上落盘的进度，而不是让进度条归零 */
+    if (state) return pctOf(state.progress)
+    return pctOf(meta?.progress)
+  }, [state, done, meta])
 
   const finishedSteps = steps.filter((s) => s.status === 'done').length
   const running = steps.find((s) => s.status === 'running')
@@ -266,8 +323,15 @@ export default function Compile({ projectId, title, mode = 'compile', onPlay, on
             </span>
             {outline ? <span className="gold">· {rangeLabel()}</span> : null}
             {running ? <span className="gold">· {running.label}进行中</span> : null}
-            {!done && !error ? <span>· 每一步都是一次真实的智能体调用</span> : null}
+            {!done && !error && watching && meta?.stage ? <span className="gold">· {meta.stage}</span> : null}
+            {!done && !error && !watching ? <span>· 每一步都是一次真实的智能体调用</span> : null}
           </div>
+
+          {watching ? (
+            <div className="resume-line">
+              这本书正在别处编译。这里只读进度，不会再发起一次——两份编译抢着写同一份断点，谁都不会编完。
+            </div>
+          ) : null}
 
           {resumed.length ? (
             <div className="resume-line">

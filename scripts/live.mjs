@@ -8,6 +8,7 @@
  */
 
 import { readFile } from 'node:fs/promises'
+import { appendFileSync, writeFileSync } from 'node:fs'
 
 const BASE_URL = process.env['INKREAL_BASE'] ?? 'http://127.0.0.1:5188'
 // 端点与密钥都只从环境变量来：别把任何人的地址和 key 写进仓库

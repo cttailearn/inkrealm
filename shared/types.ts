@@ -57,6 +57,24 @@ export interface ProjectMeta {
   /** 这一版是用什么配方编出来的（模型、参数、提示词快照）。改配方就该重编。 */
   recipe?: CompileRecipe
   error?: string
+  /**
+   * 编译进度（0-100）。编译要跑几十分钟，这期间随时能关页面：
+   * 回来时不用重跑，看一眼这里就知道编到哪一步了。
+   */
+  progress?: number
+  /** 正在跑的那一步叫什么（没有就是还没开始或已经结束） */
+  stage?: string
+  /** 每一步的状态与耗时。断点续编时也用它告诉用户「上次编到哪」 */
+  steps?: CompileStep[]
+  /** 上次中断时有没有留下能接着用的断点（有就不必重跑已编好的部分） */
+  resumable?: boolean
+  /**
+   * 断点里编到第几章。
+   *
+   * 断点的指纹把章数算在内（同一段原文编 30 章与编 100 章不是同一件事），
+   * 所以重试时必须按这个章数重新发起，否则指纹对不上，几十卷已编好的内容直接作废。
+   */
+  resumeChapters?: number
 }
 
 /* ─────────────────────────── 世界圣经 ─────────────────────────── */
@@ -491,6 +509,8 @@ export type AuditCode =
   | 'opening-missing'
   /** 幕里没有场景，或场景不属于任何一幕 */
   | 'act-orphan'
+  /** 结局条件引用了全书从没被写过的状态（这个结局永远不会照条件发生） */
+  | 'ending-unreachable'
 
 export interface AuditIssue {
   code: AuditCode
@@ -1108,6 +1128,8 @@ export interface ReadResponse {
   /** 本场还剩多少段没读 */
   remaining: number
   choices: Choice[]
+  /** 这一口气读完终幕：此刻故事收尾（读了却没判，玩家会卡在空屏上） */
+  ending?: Ending
 }
 
 /** 开局信息 */

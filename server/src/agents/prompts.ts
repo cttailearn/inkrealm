@@ -137,7 +137,10 @@ const LEVEL = `${COMMON}
 - 选项之间的差别要有意义：不是「一二三」三种走法，而是三种不同的代价。
 - 每一个 to 都必须指向真实存在的 scene id——游玩期不会现场生成场景，
   悬空的目标会被丢掉，玩家就会卡死在一条没有出口的路上。
-- 结局的触发条件必须能在状态里判定。
+- 结局的触发条件必须能在状态里判定：**只能引用书里真的有人维护的量**——
+  systems.stats 里的属性键、systems.clocks 里的时钟键、别人的分支会写进 effects.flags 的旗标，
+  以及分支会记在 effects.relations 里的人物关系。写一个谁也不写的名字，
+  这个结局就永远不会照条件发生。
 
 【硬规则 · task="level"】
 - 只负责 batch.chapterFrom–batch.chapterTo 这几章：
@@ -157,9 +160,12 @@ const LEVEL = `${COMMON}
   包含本场自己）。**每条 branch 的 to 必须是 targets 里的某一个**。
 - 2-5 条 branches，每条都要写 evidence：一句理由，说明这条路为什么在这个世界里成立
   （最好引原文里的某个细节）。
-- 恰好一条 kind="canon"（跟着原著往下走），to 一般指向 next 字段给的那一场；
-  to 指向**本场 id** 表示「接着往下读这一章」。
-- 至少一条 side 或 secret；可选一条 leave。
+- 恰好一条 kind="canon"（跟着原著往下走），to 必须指向 next 字段给的那一场。
+- **章末选项的 to 不许写本场 id**：这些选项是在本场读完最后一个字之后才出现的，
+  写本场 id 的话玩家选完只会再看到同一组选项，什么都不会发生。
+  想表达「先做这件事，然后接着往下读」，就把 to 写成 next 那一场。
+  （只有 task="checkpoints" 的段内选择点才允许 to 指向本场。）
+- 至少一条 side 或 secret；可选一条 leave。secret 必须带 requires 和 hint。
 - 有风险的分支才给 check，dc 在 8-16 之间；check 的 stat 用 vigor|will|insight|guile。
 - 需要条件的选项用 requires（属性下限 / 已有印记 / 持有道具 / 去过某地）。
 - 选项文字 8-20 字，动词开头，写玩家要做的动作，不要写结果。
@@ -219,10 +225,20 @@ const LEVEL = `${COMMON}
     "requires": { "stat": "insight", "min": 7 },
     "hint": "选项被锁住时给玩家看的原因",
     "check": { "stat": "guile", "dc": 12 },
-    "effects": { "stats": { "insight": 1 }, "flags": { "met_char_2": true } },
+    "effects": {
+      "stats": { "insight": 1 },
+      "flags": { "met_char_2": true },
+      "relations": { "char_2": 2 }
+    },
     "failEffects": { "clocks": { "danger": 1 }, "stats": { "will": -1 } }
   }]
 }
+
+【关于 relations】
+relations 记的是「这个人对你的态度变了多少」，键用人物的 char_id，值是 -3..3 的整数。
+只有当这一条路**真的让她/他对你改观**时才写（她收下了你的东西、你当众驳了他的面子）。
+这是人物关系那张账本唯一的进账方式：结局里写「某某好感度 >= 60」而全书没有一条分支记过账，
+这个结局就永远不会发生。
 
 【输出契约 · task="checkpoints"】
 {

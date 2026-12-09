@@ -100,6 +100,76 @@ export function repairBranchIds(bp: Blueprint): boolean {
   return changed
 }
 
+/**
+ * 修一次数据：章末选项的 to 指向本场。返回改了几条。
+ *
+ * 「to 指向本场」在段内选择点里是合法的（那是「读完这一场再选」）。
+ * 但章末选项是在本场最后一个字读完之后才出现的：选了它，游标已经在末尾，
+ * 读出来的是空段落、选项原样再出现一遍、场景也不换——玩家点下去什么都不会发生。
+ *
+ * 智能体写章末选项时很容易犯这个错：它想写的是「先做这件事，然后接着往下读」，
+ * 却把 to 填成了本场。这里把这类分支改成本场主线接下去的那一场
+ * （优先取本场 canon 分支指向的场景，没有就取蓝图里的下一场），
+ * 语义就变成「在本场末尾做了这件事，然后接着往下读」。
+ *
+ * 用户在编辑器里亲手写的分支（by === 'author'）一律不动——
+ * 他可能真的想要一个「留在原地再想想」的选项。
+ * 最后一场没有下一场，也保持原样：那里本来就只剩结局。
+ */
+export function repairSelfLoops(bp: Blueprint): number {
+  let fixed = 0
+  bp.scenes.forEach((scene, index) => {
+    /*
+     * 接去哪里：主线的下一场。
+     *
+     * 蓝图的 scenes 数组就是阅读顺序，所以默认取数组里的下一场；
+     * 如果这一场的 canon 指向更后面的一场（跨幕、跳章），以 canon 为准。
+     * 两者都没有——也就是最后一场——就不改：那里本来就只剩结局。
+     * 特别注意不能拿「canon 指向前面」当目标：那是回环，玩家会被送回开头。
+     */
+    const at = new Map(bp.scenes.map((s, i) => [s.id, i]))
+    const canon = scene.branches.find((b) => b.kind === 'canon' && b.to && b.to !== scene.id)
+    const canonAt = canon ? (at.get(canon.to) ?? -1) : -1
+    const next = canonAt > index ? bp.scenes[canonAt] : bp.scenes[index + 1]
+    if (!next || next.id === scene.id) return
+    for (const branch of scene.branches) {
+      if (branch.to !== scene.id) continue
+      if (branch.by === 'author') continue
+      branch.to = next.id
+      fixed += 1
+    }
+    /*
+     * 段内选择点也可能压在本场最后一段上——那时它和章末选项是同一个位置：
+     * 本场正文已经读完，选一条「留在本场」只会推进一个空游标，
+     * 屏幕上没有新字、选项原样再来一遍。这类分支同样改成「接着往下读」。
+     * 早于末段的段内选择点不动：那里「留在本场」是真的还有下一段可读。
+     */
+    const last = scene.passage.length - 1
+    for (const cp of scene.checkpoints ?? []) {
+      if (cp.para < last) continue
+      for (const branch of cp.branches) {
+        if (branch.to !== scene.id) continue
+        if (branch.by === 'author') continue
+        branch.to = next.id
+        fixed += 1
+      }
+    }
+  })
+  return fixed
+}
+
+/**
+ * 读蓝图时顺手做的一次性修复，返回是否改过。
+ *
+ * 两类历史遗留：重复的分支 id（点不动）与指向本场的章末选项（点了没反应）。
+ * 都是智能体写出来的东西、都有唯一正确的修法，所以不值得让作者手工改。
+ */
+export function repairBlueprint(bp: Blueprint): boolean {
+  const ids = repairBranchIds(bp)
+  const loops = repairSelfLoops(bp) > 0
+  return ids || loops
+}
+
 function cleanItems(raw: unknown): { itemId: string; qty: number }[] {
   const list = Array.isArray(raw) ? raw : raw ? [raw] : []
   const out: { itemId: string; qty: number }[] = []
@@ -399,7 +469,8 @@ export function splitScene(bp: Blueprint, sceneId: string, atPara: number): { fi
     if (at2 >= 0) act.sceneIds.splice(at2 + 1, 0, second.id)
     else act.sceneIds.push(second.id)
   }
-  repairBranchIds(bp)
+  /* 拆完之后前一场有了「下一场」：原先无处可接的章末自环现在可以接上了 */
+  repairBlueprint(bp)
   return { first, second }
 }
 
@@ -446,7 +517,8 @@ export function mergeScenes(bp: Blueprint, firstId: string, secondId: string): S
   bp.acts = bp.acts.filter((a) => a.sceneIds.length > 0)
   if (bp.opening.sceneId === second.id) bp.opening.sceneId = first.id
   if (bp.proposals?.length) bp.proposals = bp.proposals.map((p) => (p.sceneId === second.id ? { ...p, sceneId: first.id } : p))
-  repairBranchIds(bp)
+  /* 后一场指向自己的路并进来之后成了前一场的章末自环：接到前一场的主线下一场 */
+  repairBlueprint(bp)
   return first
 }
 

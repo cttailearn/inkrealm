@@ -391,7 +391,7 @@ shared/types.ts  前后端共享契约
 ## 命令
 
 ```bash
-pnpm test        # 63 项单测（JSON 修复、切章、分析、编译校验、原文装订、就地改编、原文变体、分镜与删除确认、回合结算、编辑器校验、续编与接缝、提示词覆盖）
+pnpm test        # 140 项单测（JSON 修复、切章、分析、编译校验、原文装订、就地改编、原文变体、分镜与删除确认、回合结算、结局求值与结局可达性审计、编辑器校验、续编与接缝、提示词覆盖）
 pnpm typecheck   # 服务端 + 前端全量类型检查
 pnpm e2e         # 端到端：建档 → 编译 → 校验「正文即原文」与分镜出处 → 四回合游玩 → 回读存档
 pnpm shots       # Playwright 截图到 _screens/（需本机已装 chromium）
@@ -403,8 +403,14 @@ pnpm check:wheel  # 翻页手感自测：五种手势的帧率、掉帧、长任
 pnpm check:import # 大文件导入压测：流式读、字数统计、原始 body 上传各花多少毫秒
 pnpm check:storage # 把 data/ 的落盘结构、存档字段、原子写临时文件逐条对着磁盘核对
 pnpm check:variant # 原文变体离线自检：无变体逐字相同 / 命中读到另一版 / 反向替换能还原原文
+pnpm check:play   # 自动通关：一路选到结局，逐字核对屏幕上的字都来自原文，且没有死路
+pnpm check:fuzz   # 随机乱按 20 局：专门找空屏、原地打转、死路
+pnpm verify       # 一把过：类型检查 → 单测 → 通关 → 乱按 → 全部验收脚本
 MODEL_KEY=sk-... pnpm live --chapters 100 --novel <文件>   # 真实模型跑长书
 ```
+
+`pnpm check:play` / `pnpm check:fuzz` / `pnpm verify` 都需要服务已经起在 `127.0.0.1:5188`；
+`pnpm verify --project <id>` 可以换一本用来通关验收的书，`--skip-tests` 跳过前面两步慢的。
 
 ---
 

@@ -579,11 +579,20 @@ export function coerceBranch(raw: unknown, index: number): Branch | null {
   const to = typeof toRaw === 'string' ? toRaw.trim().slice(0, 40) : ''
   if (!to) return null
   const by = BRANCH_ORIGINS.has(s(b['by'])) ? (s(b['by']) as BranchOrigin) : 'levelwright'
+  /*
+   * 「隐秘」必须真的是隐秘的。
+   *
+   * 模型很爱把稍微聪明一点的动作标成 secret，却不给任何条件——结果它和普通岔路
+   * 长得一模一样，甚至因为排除顺序被排到后面。这里直接降级成 side：
+   * 一条谁都能走的路就不该挂着「隐秘」的牌子。（作者手动加的分支不走这条清洗。）
+   */
+  const gated = Object.keys(requirements).length > 0
+  const finalKind: Branch['kind'] = kind === 'secret' && !gated && by !== 'author' ? 'side' : kind
   return {
     id: s(b['id']).slice(0, 40) || `br_${index + 1}`,
     text,
     intent: s(b['intent']).slice(0, 80) || '推进',
-    kind,
+    kind: finalKind,
     to,
     by,
     ...(s(b['evidence']) ? { evidence: s(b['evidence']).slice(0, 160) } : {}),
@@ -664,6 +673,15 @@ export function coerceSceneBranches(raw: Record<string, unknown>, ctx: SceneBran
       dropped.push(`「${b.text}」指向 ${b.to}，不在可选目标里`)
       continue
     }
+    /*
+     * 章末选项里 to 指向本场 = 死选项。
+     *
+     * 它出现时本场已经读到最后一个字：选了它，读出来的是空段落、选项原样再出现、
+     * 场景也不换。模型真正想写的是「先做这件事，然后接着往下读」，
+     * 这里替它接到 nextId 上。最后一场没有 nextId，保持原样——那里本来就只剩结局。
+     * （段内选择点里 to 指向本场是合法的，那是「读完这一场再选」，不在这里处理。）
+     */
+    if (b.to === ctx.sceneId && ctx.nextId && ctx.nextId !== ctx.sceneId) b.to = ctx.nextId
     const key = b.text.replace(/\s+/g, '')
     if (taken.has(key)) continue
     taken.add(key)

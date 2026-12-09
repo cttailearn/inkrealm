@@ -29,15 +29,19 @@ function statusText(p: ProjectMeta): string {
     const base = p.stats.turns > 0 ? `已游玩 ${p.stats.turns} 回合` : '蓝图就绪'
     return rest ? `${base} · 还有 ${rest} 章未编` : base
   }
-  if (p.status === 'compiling') return '正在编译…'
-  if (p.status === 'error') return '编译中断'
+  if (p.status === 'compiling') {
+    /* 编译要跑几十分钟，书架上至少得能看出它编到哪了 */
+    const pct = Math.round(p.progress ?? 0)
+    return p.stage ? `正在编译 ${pct}% · ${p.stage}` : `正在编译 ${pct}%`
+  }
+  if (p.status === 'error') return p.resumable ? '编译中断（可从断点继续）' : '编译中断'
   return '尚未编译'
 }
 
 function ctaText(p: ProjectMeta): string {
   if (p.status === 'ready') return p.hasSave || p.stats.turns > 0 ? '继续游玩' : '开始游玩'
   if (p.status === 'compiling') return '查看进度'
-  if (p.status === 'error') return '重新编译'
+  if (p.status === 'error') return p.resumable ? '接着编' : '重新编译'
   return '编译这本书'
 }
 

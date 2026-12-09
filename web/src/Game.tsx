@@ -689,6 +689,8 @@ export default function Game({ projectId, onBack, onEdit, onExtend, saveId }: Pr
     try {
       const res = await postJson<ReadResponse>(`/api/projects/${projectId}/sessions/${session.id}/read`, {})
       setSession((prev) => (prev ? { ...prev, state: res.state } : prev))
+      /* 读完终幕的那一口就是结局：不接住的话，玩家会停在空屏上，选项全是原地打转。 */
+      if (res.ending) setEnding(res.ending)
       setMore((prev) => ({
         passage: [...(prev?.passage ?? []), ...res.passage],
         beats: [...(prev?.beats ?? []), ...res.beats],

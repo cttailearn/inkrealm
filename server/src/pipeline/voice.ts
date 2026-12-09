@@ -16,7 +16,7 @@
 
 import type { AgentKey, Beat, Blueprint, Character } from '../../../shared/types.ts'
 import type { Backend } from '../llm/backend.ts'
-import { askJson } from '../agents/role.ts'
+import { askJson, pMap } from '../agents/role.ts'
 import { agentSystem } from '../agents/prompts-store.ts'
 import { coerceFail, isCoerceFailure, type CoerceFailure } from '../util/coerce-result.ts'
 import { asRecord, asString } from '../util/json.ts'
@@ -26,6 +26,8 @@ const BATCH = 36
 /** 每条台词往上/往下各带多少字的上下文。 */
 const BEFORE = 90
 const AFTER = 50
+/** 同时问几批。归因是最不值钱的一类调用（小输出），可以比别的步骤放得宽。 */
+const VOICE_CONCURRENCY = 4
 
 export interface VoiceAssignment {
   id: string
@@ -106,6 +108,8 @@ export async function attributeVoices(options: {
   maxBatches?: number
   spend?: (trace: { tokens?: number }) => void
   log?: (level: 'info' | 'warn', text: string) => void
+  /** 每归因完一批报一次，用来落进度（几百句台词要跑好几分钟） */
+  onBatch?: (done: number, total: number) => void
 }): Promise<VoiceStats> {
   const { blueprint, characters, backend, signal } = options
   const agent: AgentKey = options.agent ?? 'voicemaster'
@@ -145,54 +149,65 @@ export async function attributeVoices(options: {
   const roster = characters.map((c) => `${c.name}（${c.title || c.role}）`).join('、')
   let failed = 0
 
-  for (let b = 0; b < limit; b++) {
-    if (signal?.aborted) throw new Error('已取消')
-    const batch = batches[b]!
-    try {
-      const res = await askJson<VoiceAssignment[] | CoerceFailure>({
-        backend,
-        agent,
-        system: agentSystem(agent),
-        user: JSON.stringify({
-          task: 'voice',
-          names: characters.map((c) => c.name),
-          roster,
-          lines: batch.map((slot) => ({
-            id: slot.beat.id,
-            text: slot.beat.text,
-            before: slot.before,
-            after: slot.after,
-          })),
-        }),
-        coerce: (v) => coerceVoice(v, knownNames),
-        retries: 1,
-        ...(signal ? { signal } : {}),
-      })
-      options.spend?.(res.trace)
-      const list = res.value
-      if (isCoerceFailure(list)) {
+  /**
+   * 一批一批问，但几批同时问。
+   *
+   * 原来是一批接一批串行：百来场、几百句台词切成几十批，每批一次模型调用，
+   * 一次慢调用就把这一步拖成半小时。台词归因批与批之间互不相干
+   * （每批只回自己那批 id 的说话人），并发不会串味。
+   */
+  await pMap(
+    batches.slice(0, limit),
+    VOICE_CONCURRENCY,
+    async (batch, b) => {
+      if (signal?.aborted) throw new Error('已取消')
+      try {
+        const res = await askJson<VoiceAssignment[] | CoerceFailure>({
+          backend,
+          agent,
+          system: agentSystem(agent),
+          user: JSON.stringify({
+            task: 'voice',
+            names: characters.map((c) => c.name),
+            roster,
+            lines: batch.map((slot) => ({
+              id: slot.beat.id,
+              text: slot.beat.text,
+              before: slot.before,
+              after: slot.after,
+            })),
+          }),
+          coerce: (v) => coerceVoice(v, knownNames),
+          retries: 1,
+          ...(signal ? { signal } : {}),
+        })
+        options.spend?.(res.trace)
+        const list = res.value
+        if (isCoerceFailure(list)) {
+          failed += 1
+          return
+        }
+        const inBatch = new Map(batch.map((slot) => [slot.beat.id, slot]))
+        for (const a of list) {
+          const slot = inBatch.get(a.id)
+          if (!slot) continue
+          if (slot.beat.who) continue
+          slot.beat.who = a.name
+          const id = byName.get(a.name)
+          if (id) slot.beat.characterId = id
+          slot.beat.by = 'voicemaster'
+          stats.assigned += 1
+          stats.unattributed -= 1
+        }
+        options.onBatch?.(b, limit)
+      } catch (err) {
+        if (signal?.aborted) throw err
         failed += 1
-        continue
+        const msg = err instanceof Error ? err.message.slice(0, 80) : '未知错误'
+        log('warn', `第 ${b + 1}/${limit} 批台词没能归因（${msg}），这批先留空`)
       }
-      const inBatch = new Map(batch.map((slot) => [slot.beat.id, slot]))
-      for (const a of list) {
-        const slot = inBatch.get(a.id)
-        if (!slot) continue
-        if (slot.beat.who) continue
-        slot.beat.who = a.name
-        const id = byName.get(a.name)
-        if (id) slot.beat.characterId = id
-        slot.beat.by = 'voicemaster'
-        stats.assigned += 1
-        stats.unattributed -= 1
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err
-      failed += 1
-      const msg = err instanceof Error ? err.message.slice(0, 80) : '未知错误'
-      log('warn', `第 ${b + 1}/${limit} 批台词没能归因（${msg}），这批先留空`)
-    }
-  }
+    },
+  )
 
   if (failed) stats.skipped = Math.min(slots.length, failed * BATCH)
   return stats

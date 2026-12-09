@@ -62,19 +62,29 @@ for (let i = 0; i < 8; i++) {
 if (!seenCheckpoint) throw new Error('整场读完了也没踩到段内选择点')
 if (!last.choices?.length) throw new Error('踩到选择点了却没给选项')
 
-/* 选一条，确认能接着玩下去 */
+/* 选一条，确认能接着玩下去。
+   挑哪条不重要，重要的是「这一条该不该算一回合」得照引擎的规矩来：
+   留在本场、不检定、不给数值的那条是翻页；其余（挥拳、追问、掏钱）都是抉择。 */
 const pick = last.choices.find((c) => !c.locked) ?? last.choices[0]
+const pickedBranch = blueprint.scenes
+  .flatMap((s) => [...(s.branches ?? []), ...(s.checkpoints ?? []).flatMap((cp) => cp.branches ?? [])])
+  .find((b) => b.id === pick.id)
 const turn = await call(`/api/projects/${project.id}/sessions/${sid}/turn`, {
   method: 'POST',
   body: JSON.stringify({ choiceId: pick.id }),
 })
 console.log(`\n选了「${pick.text}」→ 回合 ${turn.state.turn}，${turn.record.passage.length} 段，选项 ${turn.record.choices.length} 条`)
 /* 「先读下去」只是接着读，不该被算成一回合；真正的抉择才推进回合数。
-   本地引擎在选择点上第一条永远是「先读下去」，所以这里应该还是 0。 */
+   判据和引擎一致：留本场 + 无检定 + 无 effects/failEffects 才是翻页。 */
 const staying = turn.record.sceneBefore === turn.record.sceneAfter
-const expected = staying ? 0 : 1
+const pureReading = Boolean(pickedBranch) && staying && !pickedBranch.check && !pickedBranch.effects && !pickedBranch.failEffects
+const expected = pureReading ? 0 : 1
 if (turn.state.turn !== expected) {
-  throw new Error(`回合数不对：换场=${!staying}，期望 ${expected}，实际 ${turn.state.turn}`)
+  throw new Error(
+    `回合数不对：${pureReading ? '翻页' : '抉择'}（留在本场=${staying}，有检定=${Boolean(pickedBranch?.check)}，有 effects=${Boolean(pickedBranch?.effects || pickedBranch?.failEffects)}），期望 ${expected}，实际 ${turn.state.turn}`,
+  )
 }
 console.log(`\n✅ 读了 ${reads} 口都没消耗回合、没动数值；选择点上有选项可点，选完正常往下走。`)
-console.log(`   「先读下去」不推进回合（${staying ? '留在本场，回合仍是 0' : '换场，回合进到 1'}），它是翻页不是抉择。`)
+console.log(
+  `   这一条是「${pureReading ? '翻页' : '抉择'}」：${pureReading ? '回合仍是 0' : '回合进到 1'}——翻页不算行动，抉择才作数。`,
+)

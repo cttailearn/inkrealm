@@ -13,7 +13,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import type { Avatar, Character, CompileRecipe, GameLocation } from '../../../shared/types.ts'
+import type { Avatar, Branch, Character, CompileRecipe, GameLocation } from '../../../shared/types.ts'
 import type { MetaOut, WorldOut } from './coerce.ts'
 import type { LevelOut } from './compile.ts'
 import { recipeKey as recipeKeyOf } from './recipe.ts'
@@ -42,6 +42,13 @@ export interface Checkpoint {
   /** 主角铸形结果：重跑时复用它，否则玩家已经选过的人会凭空消失 */
   avatars?: Avatar[]
   /**
+   * 逐场选项（键是场景 id）。
+   *
+   * 几百场、每场一次模型调用，这一整步能跑一两个钟头。只把结果留在内存里，
+   * 中途断一次就是几百次调用全白烧；所以写完一场就存一场，重来时已写好的直接复用。
+   */
+  branches?: Record<string, Branch[]>
+  /**
    * 后段步骤的产出（键与 STEPS 里的 id 一致）。
    *
    * 前半本最贵的是「读全书」的那几步，但最容易失败的往往在最后几步
@@ -51,10 +58,22 @@ export interface Checkpoint {
   later?: Record<string, unknown>
 }
 
+/* 新增字段一律可选，所以不必提版本号：提了会把用户手上正在跑的断点一起作废 */
 const VERSION = 2
 
 function checkpointPath(id: string): string {
   return `${projectDir(id)}/checkpoint.json`
+}
+
+/**
+ * 续编断点单独放一个文件。
+ *
+ * 和首次编译共用一个文件会互相踩：首次编译的断点里存的是「编到第 30 章」，
+ * 续编的断点里存的是「续到第 200 章」，写在一起谁覆盖谁都是错的，
+ * 而且 resumeInfo 会把续编的章数当成首次编译的章数报给用户。
+ */
+function extendCheckpointPath(id: string): string {
+  return `${projectDir(id)}/checkpoint.extend.json`
 }
 
 /** 原文与范围的指纹：任何一项变了，断点就不再适用。 */
@@ -91,6 +110,26 @@ export function clearCheckpoint(id: string): void {
   if (exists(file)) removeFile(file)
 }
 
+/* ── 续编断点：同一套结构，换个文件 ── */
+
+export function readExtendCheckpoint(id: string, fingerprint: string, recipeKey?: string): Checkpoint | null {
+  const cp = readJsonOr<Checkpoint>(extendCheckpointPath(id))
+  if (!cp || cp.v !== VERSION) return null
+  if (cp.fingerprint !== fingerprint) return null
+  if (recipeKey && cp.recipeKey && cp.recipeKey !== recipeKey) return null
+  return cp
+}
+
+export function writeExtendCheckpoint(id: string, cp: Checkpoint): void {
+  ensureDir(projectDir(id))
+  writeJson(extendCheckpointPath(id), cp)
+}
+
+export function clearExtendCheckpoint(id: string): void {
+  const file = extendCheckpointPath(id)
+  if (exists(file)) removeFile(file)
+}
+
 /** 新建一个空断点。 */
 export function newCheckpoint(fingerprint: string, chapters: number, recipe?: CompileRecipe): Checkpoint {
   return {
@@ -116,4 +155,32 @@ export function checkpointSteps(cp: Checkpoint | null): string[] {
   if (cp.level && Object.keys(cp.level).length) out.push('level')
   for (const key of Object.keys(cp.later ?? {})) out.push(key)
   return out
+}
+
+/**
+ * 这本书有没有留下能接着用的断点。
+ *
+ * 只看「有没有存下东西」，不核对指纹：调用它的地方（书架列表）手里没有原文，
+ * 算不出指纹。真正的复用与否由编译时的 readCheckpoint 说了算——
+ * 这里只负责别把「可以从断点继续」说成「从头再来」。
+ */
+export function hasCheckpoint(id: string): boolean {
+  const cp = readJsonOr<Checkpoint>(checkpointPath(id))
+  if (!cp || cp.v !== VERSION) return false
+  return checkpointSteps(cp).length > 0
+}
+
+/** 断点里编到第几章、已经攒下哪些步骤。断点续编要照着这个章数重跑，指纹才对得上。 */
+export interface ResumeInfo {
+  chapters: number
+  steps: string[]
+  savedAt: string
+}
+
+export function resumeInfo(id: string): ResumeInfo | null {
+  const cp = readJsonOr<Checkpoint>(checkpointPath(id))
+  if (!cp || cp.v !== VERSION) return null
+  const steps = checkpointSteps(cp)
+  if (!steps.length) return null
+  return { chapters: cp.chapters, steps, savedAt: cp.savedAt }
 }

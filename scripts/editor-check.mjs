@@ -77,6 +77,15 @@ for (let i = 0; i < 12; i++) {
   const last = s.branches[s.branches.length - 1]
   await req('DELETE', `/api/projects/${project.id}/scenes/${scene.id}/branches/${last.id}`)
 }
+/* 上一次自测留下的待定提议也要清掉——补分支时会连同提议一起数，
+   留着它，这一场看起来永远「选项已经够多了」，就补不出新的来。
+   注意这个接口连已处理的提议一起返回，只有 pending 的才拒绝得动。 */
+for (let i = 0; i < 12; i++) {
+  const all = (await req('GET', `/api/projects/${project.id}/proposals?sceneId=${scene.id}`)).data.proposals ?? []
+  const pending = all.filter((p) => p.status === 'pending')
+  if (pending.length === 0) break
+  await req('POST', `/api/projects/${project.id}/proposals/${pending[0].id}`, { accept: false })
+}
 
 // 4. 加一条选项
 const added = await req('POST', `/api/projects/${project.id}/scenes/${scene.id}/branches`, {
@@ -112,12 +121,19 @@ const badSecret = await req('POST', `/api/projects/${project.id}/scenes/${scene.
 if (badSecret.status !== 400) die('无条件隐秘分支没有被拒绝', badSecret)
 ok('拒绝无条件隐秘分支', String(badSecret.data?.error ?? '').slice(0, 40))
 
-// 7. AI 补分支（本地引擎，确定性）
+// 7. AI 补分支（本地引擎，确定性）——提议制：先停在提案里，点头才进选项
 const suggested = await req('POST', `/api/projects/${project.id}/scenes/${scene.id}/suggest`, {
   note: '想让主角先去问摆渡人，再决定要不要上船',
 })
 if (suggested.status !== 200) die('AI 补分支失败', suggested.data)
-ok('AI 补分支', `${suggested.data.branches.length} 条 · ${String(suggested.data.note).slice(0, 60)}`)
+const proposals = suggested.data.proposals ?? []
+if (proposals.length === 0) die('AI 没提出任何选项', suggested.data)
+ok('AI 补分支', `${proposals.length} 条提议 · ${String(suggested.data.note).slice(0, 60)}`)
+
+// 7b. 点头之后，那一条才真的变成能点的选项
+const accepted = await req('POST', `/api/projects/${project.id}/proposals/${proposals[0].id}`, { accept: true })
+if (accepted.status !== 200) die('采纳提议失败', accepted.data)
+ok('采纳提议', `${accepted.data.branch.text} → ${accepted.data.branch.to}`)
 
 // 8. 删掉第 4 步加的那条
 const removed = await req('DELETE', `/api/projects/${project.id}/scenes/${scene.id}/branches/${newBranch.id}`)
@@ -136,21 +152,24 @@ ok('开档', `${session.id} · 开场选项 ${sessionRes.data.opening.choices.le
 // 走到编辑器改过的那一场：沿「原典」主线往下翻，最多十步
 let sid = session.id
 let cur = (await req('GET', `/api/projects/${project.id}/sessions/${sid}`)).data.session.state.sceneId
+/* 选项要从屏幕上来——段内选择点的选项和蓝图章末分支不是同一批，
+   拿蓝图里的 id 去点，只会得到「这个选项已经不在当前场景里了」。 */
+let onScreen = sessionRes.data.opening.choices ?? []
 for (let hop = 0; cur !== scene.id && hop < 10; hop++) {
-  const here = after.scenes.find((s) => s.id === cur)
-  const onward = here?.branches.find((b) => b.kind === 'canon' && !b.requires) ?? here?.branches[0]
+  const onward = onScreen.find((c) => c.kind === 'canon' && !c.locked) ?? onScreen.find((c) => !c.locked)
   if (!onward) break
   const step = await req('POST', `/api/projects/${project.id}/sessions/${sid}/turn`, { choiceId: onward.id })
   if (step.status !== 200) break
   cur = step.data.state.sceneId
+  onScreen = step.data.record.choices ?? []
 }
 console.log(`   走到了 ${cur}`)
 
+/* 优先点我们刚采纳的那一条；它不在屏上就点一条能点的 */
 const playable =
-  after.scenes
-    .find((s) => s.id === cur)
-    ?.branches.find((b) => b.text === suggested.data.branches[0]?.text) ??
-  after.scenes.find((s) => s.id === cur)?.branches[0]
+  onScreen.find((c) => c.text === accepted.data.branch.text && !c.locked) ??
+  onScreen.find((c) => c.kind === 'canon' && !c.locked) ??
+  onScreen.find((c) => !c.locked)
 if (!playable) die('这一场没有可点的选项', cur)
 const turn = await req('POST', `/api/projects/${project.id}/sessions/${sid}/turn`, { choiceId: playable.id })
 if (turn.status !== 200) die('回合失败', turn.data)

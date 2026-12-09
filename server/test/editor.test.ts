@@ -2,8 +2,8 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { addBranch, EditError, normalizeBranch, patchScene, removeBranch, repairBranchIds, updateBranch } from '../src/edit/ops.ts'
-import { coerceBranches } from '../src/pipeline/coerce.ts'
+import { addBranch, EditError, normalizeBranch, patchScene, removeBranch, repairBranchIds, repairBlueprint, repairSelfLoops, updateBranch } from '../src/edit/ops.ts'
+import { coerceBranches, coerceSceneBranches } from '../src/pipeline/coerce.ts'
 
 /** 最小蓝图：两场，第一场一条 canon 一条 secret */
 function tinyBlueprint() {
@@ -152,11 +152,19 @@ test('coerceBranches：文字重复的选项被合并，kind 与去向保留', (
   const out = coerceBranches([
     { text: '往渡口去', to: 's2', kind: 'canon' },
     { text: '往渡口去', to: 's1', kind: 'side' },
-    { text: '问一句没人敢问的话', to: 's2', kind: 'secret' },
+    { text: '问一句没人敢问的话', to: 's2', kind: 'secret', requires: { stat: 'insight', min: 8 } },
   ])
   assert.equal(out.length, 2)
   assert.equal(out[0]!.to, 's2')
   assert.equal(out[1]!.kind, 'secret')
+})
+
+test('coerceBranches：没有条件的「隐秘」自动降级成岔路——谁都看得见的就不叫隐秘', () => {
+  const out = coerceBranches([{ text: '问一句没人敢问的话', to: 's2', kind: 'secret' }])
+  assert.equal(out[0]!.kind, 'side')
+  /* 作者自己写的不降级：他可能就是想留一条「明面上的暗线」，由他去。 */
+  const kept = coerceBranches([{ text: '问一句没人敢问的话', to: 's2', kind: 'secret', by: 'author' }])
+  assert.equal(kept[0]!.kind, 'secret')
 })
 
 test('coerceBranches 不负责校验目标是否存在——这一层由 coerceLevel 与编辑器负责', () => {
@@ -165,3 +173,81 @@ test('coerceBranches 不负责校验目标是否存在——这一层由 coerceL
   assert.equal(out.length, 1)
   assert.equal(out[0]!.to, 's9')
 })
+
+/* ─────────── 章末选项指向本场：玩家点了什么都不会发生 ─────────── */
+
+test('repairSelfLoops：章末自环接到主线下一场，玩家的选择才有后果', () => {
+  const bp = tinyBlueprint()
+  bp.scenes[0]!.branches.push(
+    { id: 'br_x', text: '先问清楚她是谁', intent: '试探', kind: 'side', to: 's1' },
+    { id: 'br_y', text: '装作没听见', intent: '回避', kind: 'side', to: 's1' },
+  )
+  assert.equal(repairSelfLoops(bp), 2)
+  assert.deepEqual(
+    bp.scenes[0]!.branches.map((b) => b.to),
+    ['s2', 's2', 's2', 's2'],
+  )
+})
+
+test('repairSelfLoops：作者亲手写的自环不动——他可能真要一个「留在原地想想」', () => {
+  const bp = tinyBlueprint()
+  bp.scenes[0]!.branches.push({ id: 'br_x', text: '先坐下来想一想', intent: '停顿', kind: 'side', to: 's1', by: 'author' })
+  assert.equal(repairSelfLoops(bp), 0)
+  assert.equal(bp.scenes[0]!.branches.at(-1)!.to, 's1')
+})
+
+test('repairSelfLoops：段内选择点的自环是合法的，不许动', () => {
+  const bp = tinyBlueprint()
+  /* 后面还有段落可读——这里的「留在本场」是真的接着往下读，不是空转 */
+  bp.scenes[0]!.passage = ['钟响了十七下。', '雾从台阶底下漫上来。', '她没有说话。']
+  bp.scenes[0]!.checkpoints = [
+    { id: 'cp_1', anchor: '钟响了十七下', para: 0, branches: [{ id: 'cpb_1', text: '接着往下读', intent: '继续', kind: 'canon', to: 's1' }] },
+  ]
+  assert.equal(repairSelfLoops(bp), 0)
+  assert.equal(bp.scenes[0]!.checkpoints[0]!.branches[0]!.to, 's1')
+})
+
+test('repairSelfLoops：选择点压在本场最后一段上时，自环要接走——那和章末自环是同一个位置', () => {
+  const bp = tinyBlueprint()
+  /* 本场只有一段，选择点就落在它上面：本场已经没有下一段可读了，
+     「留在本场」只会推一个空游标出去，屏幕上不出现新字、选项原样再来一遍。 */
+  bp.scenes[0]!.checkpoints = [
+    {
+      id: 'cp_tail',
+      anchor: '钟响了十七下',
+      para: 0,
+      branches: [
+        { id: 'cpb_a', text: '出声替她辩一句', intent: '护人', kind: 'side', to: 's1' },
+        { id: 'cpb_b', text: '不接话，等门口那人进来', intent: '观望', kind: 'canon', to: 's2' },
+      ],
+    },
+  ]
+  assert.equal(repairSelfLoops(bp), 1, '只有指回本场的那一条该改')
+  const cps = bp.scenes[0]!.checkpoints[0]!.branches
+  assert.equal(cps.find((b) => b.id === 'cpb_a')!.to, 's2', '它应该变成「做完这件事，接着往下读」')
+  assert.equal(cps.find((b) => b.id === 'cpb_b')!.to, 's2', '本来指向下一场的不动')
+})
+
+test('repairSelfLoops：最后一场没有下一场，保持原样；已经修过的不再改', () => {
+  const bp = tinyBlueprint()
+  bp.scenes[1]!.branches.push({ id: 'br_last', text: '再看一眼渡口', intent: '留恋', kind: 'side', to: 's2' })
+  assert.equal(repairSelfLoops(bp), 0)
+  const clean = tinyBlueprint()
+  assert.equal(repairSelfLoops(clean), 0)
+})
+
+test('coerceSceneBranches：模型把章末选项写成本场时，替它接到 next', () => {
+  const out = coerceSceneBranches(
+    {
+      branches: [
+        { text: '跟着钟声走', to: 's2', kind: 'canon', evidence: '原文里他确实追着钟声去了' },
+        { text: '先数一数钟响了几下', to: 's1', kind: 'side', evidence: '原文写了十七下' },
+      ],
+    },
+    { sceneId: 's1', targets: ['s1', 's2'], nextId: 's2' },
+  )
+  assert.ok(Array.isArray(out))
+  const self = (out as { text: string; to: string }[]).find((b) => b.text === '先数一数钟响了几下')
+  assert.equal(self?.to, 's2', '章末选项必须指向下一场，否则玩家选完只会再看到同一组选项')
+})
+

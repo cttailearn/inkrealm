@@ -82,6 +82,8 @@ export interface ReadOptions {
   session: SessionData
   bible: WorldBible
   blueprint: Blueprint
+  /** 一局最多走多少回合；不传用引擎默认值。读这一口也要按同一个预算判结局 */
+  maxTurns?: number
 }
 
 export interface ReadResult {
@@ -93,6 +95,14 @@ export interface ReadResult {
   checkpoint?: Checkpoint
   remaining: number
   choices: Choice[]
+  /**
+   * 读到这一口刚好把终幕读完。
+   *
+   * 「先读下去」不进 playTurn，所以原来那条路完全不判结局：玩家把最后一屏读完，
+   * 屏幕上是空白，剩下三个选项又都指向本场——只能原地打转，永远拿不到结局。
+   * 结局判定跟着「读」一起走，才不会漏。
+   */
+  ending?: Ending
 }
 
 /** 这一段读到的原文里有哪些台词与分镜（按段落区间裁出来）。 */
@@ -111,13 +121,19 @@ function chunkLines(blueprint: Blueprint, bible: WorldBible, sceneId: string, st
  *
  * 不消耗回合、不掷骰、不改数值——只是把阅读游标往前推。
  */
-export function readOn({ session, bible, blueprint }: ReadOptions): ReadResult {
+export function readOn({ session, bible, blueprint, maxTurns }: ReadOptions): ReadResult {
   const step = advanceReading(blueprint, session.state)
-  const state = step.state
+  let state = step.state
   const here = currentScene(blueprint, state)
   const view = viewScene(here, state, undefined, variantNames(blueprint, bible))
   const passage = view.passage.slice(step.from, step.upto)
   const { beats, npcs } = chunkLines(blueprint, bible, here.id, state, step.from, step.upto, passage.join(''))
+
+  /* 「先读下去」也要判结局：终幕读完的那一口就是收尾，不能把玩家留在空屏上。 */
+  const hit = checkEnding(blueprint, state, maxTurns, bible.characters)
+  const ending = hit ? hit.ending : undefined
+  if (ending) state = { ...state, endingId: ending.id }
+
   session.state = state
   session.updatedAt = nowIso()
   return {
@@ -127,7 +143,9 @@ export function readOn({ session, bible, blueprint }: ReadOptions): ReadResult {
     npcs,
     ...(step.checkpoint ? { checkpoint: step.checkpoint } : {}),
     remaining: step.remaining,
-    choices: branchChoices(blueprint, state),
+    /* 已经收尾就不再给选项：点下去也没有下一屏了 */
+    choices: ending ? [] : branchChoices(blueprint, state),
+    ...(ending ? { ending } : {}),
   }
 }
 
@@ -170,8 +188,24 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   state = { ...state, turn }
 
   /* 结算之后才往下读：换场从新一场第一段读起，留在本场就从当前游标接着读 */
-  const step = advanceReading(blueprint, state)
+  let step = advanceReading(blueprint, state)
   state = step.state
+  /*
+   * 有一类数据会让玩家点出「空屏」：段内选择点恰好压在本场最后一段上，
+   * 而它的某条分支又指回本场。此时本场正文早已读完，游标无处可推——
+   * 屏幕上不出现新字，同一批选项原样再来一遍，点了等于没点。
+   * 这在语义上和「章末选项指回本场」是同一件事：他就是想接着往下读。
+   * 所以这里不丢一条空屏，而是顺着本场的主线接到下一场。
+   */
+  if (!step.paras.length && step.remaining === 0 && staying) {
+    const onward = (before.branches ?? []).find((b) => b.kind === 'canon' && b.to !== before.id)
+    const nextScene = onward ? sceneOf(blueprint, onward.to) : undefined
+    if (nextScene) {
+      state = moveTo(state, blueprint, nextScene.id)
+      step = advanceReading(blueprint, state)
+      state = step.state
+    }
+  }
   const here = currentScene(blueprint, state)
   /* 同一段原文在不同身份/能力/来路下可能读到不同的版本。
      没有变体命中时，这里返回的就是 passage 本身——原文一个字都没变。 */
@@ -180,7 +214,7 @@ export function playTurn({ session, bible, blueprint, choiceId, maxTurns }: Play
   const { beats, npcs } = chunkLines(blueprint, bible, here.id, state, step.from, step.upto, passage.join(''))
 
   const choices = branchChoices(blueprint, state)
-  const hit = checkEnding(blueprint, state, maxTurns)
+  const hit = checkEnding(blueprint, state, maxTurns, bible.characters)
   const ending = hit ? hit.ending : undefined
   if (ending) state = { ...state, endingId: ending.id }
 

@@ -40,7 +40,7 @@ import { adaptPassages } from './adapt.ts'
 import { designVariants } from './variant-design.ts'
 import { addOmissions, attachScripts } from './beats.ts'
 import { makeRunner, type Runner, type StepDef } from './runner.ts'
-import { checkpointSteps, clearCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, staleRecipeCheckpoint, writeCheckpoint, type Checkpoint } from './checkpoint.ts'
+import { checkpointSteps, clearCheckpoint, clearExtendCheckpoint, fingerprintOf, newCheckpoint, readCheckpoint, readExtendCheckpoint, staleRecipeCheckpoint, writeCheckpoint, writeExtendCheckpoint, type Checkpoint } from './checkpoint.ts'
 import { buildRecipe, recipeDiff, recipeKey as recipeKeyOf, RECIPE_VERSION } from './recipe.ts'
 import {
   coerceAvatars,
@@ -62,6 +62,7 @@ import {
 } from './coerce.ts'
 import { attributeVoices, voiceCoverage } from './voice.ts'
 import { auditBlueprint } from './audit.ts'
+import { repairSelfLoops } from '../edit/ops.ts'
 import {
   readBible,
   readBlueprint,
@@ -350,6 +351,13 @@ export function fillThreads(blueprint: Blueprint, avatars: Avatar[]): number {
         to: s.next,
         requires: { avatar: av.id },
         hint: '这条路只有这个身份的人会想到',
+        /*
+         * 补齐分支也得有依据。
+         *
+         * 这不是模型编的剧情，是「这个人本来就有的行事方式」被摆上桌面，
+         * 所以依据写他的内驱力，而不是替他编一句原文里没有的台词。
+         */
+        evidence: `人物卡：${av.characterId}的行事方式是「${av.drive.slice(0, 40)}」，这一条照它来。`,
         effects: { flags: { [`thread_${av.id}_${k + 1}`]: true } },
       }
       s.scene.branches.push(branch)
@@ -372,6 +380,7 @@ export function fillThreads(blueprint: Blueprint, avatars: Avatar[]): number {
         to: s.next,
         requires: { talent: t.id },
         hint: `你得先有「${t.name}」`,
+        evidence: `能力卡：${t.name}——${t.blurb.slice(0, 60)}`,
         ...(t.bonus ? { check: { stat: t.bonus.stat, dc: 9 + Math.min(3, Math.max(0, t.bonus.value)) } } : {}),
         effects: { flags: { [`used_${t.id}`]: true } },
       })
@@ -514,7 +523,12 @@ async function planLevel(options: {
         runner.log('levelwright', 'warn', `${tag} 失败（${msg}），劈成两半重来`)
         const left = await planSlice(from, mid, depth + 1)
         const right = await planSlice(mid, to, depth + 1)
-        return { ...mergeBatches([left, right]), acts: [...left.acts, ...right.acts] }
+        const merged = { ...mergeBatches([left, right]), acts: [...left.acts, ...right.acts] } as LevelOut
+        /* 劈开重来得到的整卷也要落盘。
+           只存两半的话，下次重试时整卷键仍然命不中，模型会把这一卷从头再写一遍——
+           而两半其实已经在断点里躺着了，等于白烧一次。 */
+        options.onSlice?.(cacheKey, merged)
+        return merged
       }
       throw err
     }
@@ -535,6 +549,45 @@ async function planLevel(options: {
 }
 
 /* ─────────────────────────────── 逐场选项趟 ─────────────────────────────── */
+
+/**
+ * 逐场落盘的节流器。
+ *
+ * 几百场场景跑完要一两个钟头，中途断了不能整段重来，所以每写完一场就该存一次。
+ * 但断点里装着全部场景的原文与选项，文件可能好几兆：每场同步写一次，
+ * 几百次磁盘写会把事件循环拖住，反而让编译更慢。
+ *
+ * 折中：最多每 3 秒落一次，另外留一个「最后一定写」的收尾，
+ * 保证真正断掉时磁盘上的进度最多落后 3 秒。
+ */
+function makeSaver(write: () => void): { touch: () => void; flush: () => void } {
+  let last = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    last = Date.now()
+    write()
+  }
+  const touch = () => {
+    const gap = Date.now() - last
+    if (gap >= 3000) {
+      flush()
+      return
+    }
+    if (timer) return
+    timer = setTimeout(() => {
+      timer = null
+      last = Date.now()
+      write()
+    }, 3000 - gap)
+    /* 定时器不该把进程吊着不退出 */
+    if (typeof timer === 'object' && timer && 'unref' in timer) timer.unref()
+  }
+  return { touch, flush }
+}
 
 /**
  * 逐场写选项。
@@ -561,6 +614,15 @@ async function planOptions(options: {
   concurrency: number
   /** 只写这些场景的选项；不填就全书 */
   sceneIds?: string[]
+  /**
+   * 逐场落盘的断点：每写完一场就交出去一次。
+   *
+   * 一本书几百场，每场一次模型调用，这一整步跑上一两个钟头很正常。
+   * 只在整步结束时才落盘，中途断一次就是几百次调用全白烧——
+   * 所以这里一场一存，重来时已写好的场景直接复用。
+   */
+  cache?: Record<string, Branch[]>
+  onScene?: (sceneId: string, branches: Branch[]) => void
 }): Promise<{ scenes: number; branches: number; fallback: number }> {
   const { blueprint, characters, backend, runner, locations } = options
   const wanted = options.sceneIds ? new Set(options.sceneIds) : null
@@ -582,8 +644,24 @@ async function planOptions(options: {
   let written = 0
   let fallback = 0
 
+  /* 已经写过选项的场景直接从断点取回：一整个钟头的调用不该白烧 */
+  const cache = options.cache
+  if (cache) {
+    let reused = 0
+    for (const scene of todo) {
+      const saved = cache[scene.id]
+      if (Array.isArray(saved) && saved.length) {
+        scene.branches = saved
+        written += saved.length
+        reused += 1
+      }
+    }
+    if (reused) runner.log('levelwright', 'info', `${reused} 场选项复用上次的结果，没有重新调用模型`)
+  }
+  const pending = todo.filter((s) => !(s.branches.length > 0 && cache?.[s.id]))
+
   await pMap(
-    todo,
+    pending,
     Math.max(1, Math.min(4, options.concurrency * 2)),
     async (scene) => {
       if (options.signal?.aborted) return
@@ -631,6 +709,7 @@ async function planOptions(options: {
         const list = res.value
         scene.branches = list
         written += list.length
+        options.onScene?.(scene.id, list)
       } catch (err) {
         if (options.signal?.aborted) throw err
         /* 写不出选项不是致命错误：出口还在，合成一条就能往下走 */
@@ -645,6 +724,8 @@ async function planOptions(options: {
         }))
         scene.branches = synth
         fallback += 1
+        /* 合成的出口也存下来：否则重来时这一场又会再失败一次 */
+        options.onScene?.(scene.id, synth)
         const msg = err instanceof Error ? err.message.slice(0, 70) : '未知错误'
         runner.log('levelwright', 'warn', `「${scene.title}」的选项没写出来（${msg}），先用出口合成 ${synth.length} 条`)
       }
@@ -724,7 +805,51 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
      编辑器里能一眼看出前后两版是谁写的。 */
   const stamps: Record<string, StepStamp> = {}
   const stampRecipe = buildRecipe(options.settings)
-  const runner = makeRunner(STEPS, emit, options.onProgress, (id) => {
+
+  /**
+   * 进度落盘。
+   *
+   * 编译是 SSE：页面一关、或者服务一重启，进程里那点进度就全没了，
+   * 用户回来只能看到一句「编译中」，不知道自己那几十分钟花到了哪。
+   * 所以每一步的状态变化都顺手写进 meta.json——刷新页面能接着看，
+   * 断点续编时也能一眼看出「上次编到哪一步」。
+   */
+  let runnerRef: Runner | null = null
+  const persistProgress = (detail?: string) => {
+    const r = runnerRef
+    if (!r) return
+    const current = readMeta(meta.id)
+    if (!current) return
+    const running = r.state.steps.find((s) => s.status === 'running')
+    try {
+      if (current.status === 'ready') {
+        /*
+         * 装订那一步（见本文件「9. 装订」）自己先把 meta 写成 ready，
+         * 等 runner 随后发出「assemble 完成」时 status 已经是 ready 了。
+         * 这里若照旧直接 return，meta.json 里的 steps 就永远停在 assemble=running，
+         * 刷新页面看到的是「编完了，但最后一步还在转」。
+         * ready 之后只剩收尾，所以只把 steps 补齐，progress / stage 不再动。
+         */
+        writeMeta({ ...current, steps: r.state.steps.map((s) => ({ ...s })) })
+        return
+      }
+      writeMeta({
+        ...current,
+        progress: r.state.progress,
+        ...(running ? { stage: detail ? `${running.label} · ${detail}` : running.label } : {}),
+        steps: r.state.steps.map((s) => ({ ...s })),
+        updatedAt: nowIso(),
+      })
+    } catch {
+      /* 进度写不进去不该让编译挂掉 */
+    }
+  }
+  const emitWithProgress = (event: CompileEvent) => {
+    emit(event)
+    if (event.type === 'step') persistProgress()
+  }
+
+  const runner = makeRunner(STEPS, emitWithProgress, options.onProgress, (id) => {
     const def = STEPS.find((s) => s.id === id)
     stamps[id] = {
       at: Date.now(),
@@ -735,6 +860,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       prompt: stampRecipe.prompts[def?.agent ?? ''] ?? '',
     }
   })
+  runnerRef = runner
   const { log, step, artifact } = runner
   let spentTokens = 0
   const spend = (trace: { tokens?: number }) => {
@@ -1031,12 +1157,13 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
      所以 6 章一卷、最多 6 场；某一卷失败就把它对半劈开重来。 */
   const level = await step('level', 'levelwright', async () => {
     cp.level = cp.level ?? {}
+    const batchTotal = Math.max(1, Math.ceil(chapters.length / tuning.chaptersPerBatch))
     const merged = await planLevel({
       chapters,
       chapterOffset: 0,
       totalChapters: limit,
       idBase: '',
-      batchCount: Math.max(1, Math.ceil(chapters.length / tuning.chaptersPerBatch)),
+      batchCount: batchTotal,
       batchIndex: 1,
       title: meta.title,
       author: meta.author,
@@ -1055,6 +1182,8 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       onSlice: (key, value) => {
         cp.level![key] = value
         saveCp()
+        /* 这一步要跑十几二十分钟，中间一个字都不写的话，用户关掉页面就再也看不出编到哪了 */
+        persistProgress(`已编好 ${Object.keys(cp.level ?? {}).length} / ${batchTotal} 卷`)
       },
     })
     chainCanon(merged)
@@ -1077,6 +1206,9 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     avatars,
   }
   await step('options', 'levelwright', async () => {
+    /* 逐场选项也走断点：每写完一场就落盘，中途断了不必重写几百场 */
+    cp.branches = cp.branches ?? {}
+    const branchSaver = makeSaver(saveCp)
     const res = await planOptions({
       blueprint: blueprint0,
       locations,
@@ -1086,7 +1218,15 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       ...(signal ? { signal } : {}),
       spend,
       concurrency: tuning.concurrency,
+      cache: cp.branches,
+      onScene: (sceneId, branches) => {
+        cp.branches![sceneId] = branches
+        branchSaver.touch()
+        persistProgress(`已写 ${Object.keys(cp.branches ?? {}).length} / ${blueprint0.scenes.length} 场的选项`)
+      },
     })
+    /* 整步跑完强制落一次：节流器里可能还压着最后几场 */
+    branchSaver.flush()
     chainCanon(blueprint0)
     log(
       'levelwright',
@@ -1149,8 +1289,24 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
     const size = Math.max(1, tuning.chaptersPerBatch)
     const total = chapters.length
     let failed = 0
+
+    /**
+     * 一卷一卷问，但几卷同时问。
+     *
+     * 原来是纯粹串行：一百章十七卷，每卷一次模型调用，赶上一次慢调用就是十几分钟，
+     * 而且中间还要被前卷补出来的名字挡着。名册这件事各卷之间没有依赖
+     * （新名字只是「别重复造人」的提示，重复了后面去重也来得及），所以并发是安全的。
+     *
+     * 并发度比关卡低一档：名册的 prompt 里塞着一整卷原文，是最占带宽的一类调用。
+     */
+    const spans: Array<{ from: number; to: number }> = []
     for (let from = 0; from < total; from += size) {
-      const to = Math.min(total, from + size)
+      spans.push({ from, to: Math.min(total, from + size) })
+    }
+    const pending = new Map(spans.map((s) => [`${s.from}-${s.to}`, s]))
+    const rosterConcurrency = Math.max(1, Math.min(3, tuning.concurrency + 1))
+
+    await pMap(spans, rosterConcurrency, async ({ from, to }) => {
       if (signal?.aborted) throw new Error('已取消')
       const slice = chapters.slice(from, to)
       try {
@@ -1182,12 +1338,16 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
         spend(res.trace)
         const out = res.value
         if (!out || 'details' in out) throw new Error('这一卷的名册说不出个所以然')
+        /* 并发写共享数组：Node 是单线程，push 之间不会被打断，但 id/名字要去重 */
         for (const c of out.characters) {
+          if (characters.some((x) => x.name === c.name)) continue
           characters.push(c)
           knownNames.push(c.name)
           addedChars += 1
         }
         for (const l of out.locations) {
+          if (locations.some((x) => x.name === l.name)) continue
+          if (usedLocationIds.includes(l.id)) l.id = `${l.id}_${locations.length}`
           locations.push(l)
           knownPlaces.push(l.name)
           usedLocationIds.push(l.id)
@@ -1199,13 +1359,18 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
           'info',
           `第 ${from + 1}–${to} 章：新出场 ${out.characters.length} 人 / ${out.locations.length} 地`,
         )
+        pending.delete(`${from}-${to}`)
+        persistProgress(`已读 ${spans.length - pending.size} / ${spans.length} 卷的名册`)
       } catch (err) {
         if (signal?.aborted) throw err
         failed += 1
+        pending.delete(`${from}-${to}`)
         const msg = err instanceof Error ? err.message.slice(0, 70) : '未知错误'
         log('rosterkeeper', 'warn', `第 ${from + 1}–${to} 章的名册没读出来（${msg}），这一卷先用已有名册`)
       }
-    }
+    })
+    /* 并发完成的顺序是乱的：账本按章节顺序排好，读起来才对得上书 */
+    ledger.sort((a, b) => a.from - b.from)
     blueprint.ledger = ledger
     if (addedChars || addedPlaces) {
       log('rosterkeeper', 'info', `全书名册补到 ${characters.length} 人 / ${locations.length} 地`)
@@ -1244,6 +1409,7 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       ...(signal ? { signal } : {}),
       spend,
       log: (level, text) => log('voicemaster', level, text),
+      onBatch: (done, total) => persistProgress(`已归因 ${done} / ${total} 批台词`),
     })
     const after = voiceCoverage(blueprint)
     if (res.assigned) {
@@ -1508,7 +1674,19 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
      在编辑器里变成一份待办清单——能点进去、能改掉、能复查。
      模型（因果校验官）只作为补充意见：它看的是语义，代码看的是结构。 */
   await step('audit', 'arbiter', async () => {
-    const report = auditBlueprint(blueprint)
+    /*
+     * 体检之前先收掉「章末选项指向本场」这类死选项。
+     *
+     * 它是智能体写选项时最常犯的错：玩家选完只会再看到同一组选项。
+     * 不收的话，体检会把它们一条条列进待办，作者只能手工改几百条；
+     * 而它们的正确写法是唯一的（接到主线下一场），交给代码改就行。
+     * 用户在编辑器里亲手写的分支（by='author'）不动。
+     */
+    const looped = repairSelfLoops(blueprint)
+    if (looped) {
+      log('compiler', 'info', `收掉了 ${looped} 条「指向本场」的章末选项：已改成接到主线的下一场（原来的写法玩家选了只会原地打转）`)
+    }
+    const report = auditBlueprint(blueprint, { characters } as WorldBible)
     blueprint.audit = report
     const errors = report.issues.filter((i) => i.severity === 'error')
     const warns = report.issues.filter((i) => i.severity === 'warn')
@@ -1588,6 +1766,9 @@ export async function runCompile(options: CompileOptions): Promise<ProjectMeta> 
       hasSave: false,
       coverage,
       recipe: stampRecipe,
+      progress: 100,
+      stage: undefined,
+      resumable: false,
       ...(adaptation ? { adaptation, adaptationApplied: adaptRes.applied } : {}),
     }
     writeMeta(done)
@@ -1633,7 +1814,38 @@ export interface ExtendOptions {
  */
 export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta> {
   const { meta, emit, signal } = options
-  const runner = makeRunner(EXTEND_STEPS, emit, options.onProgress)
+  /* 续编同样要把进度写进 meta：它和首次编译一样可能跑上十几分钟 */
+  let runnerRef: Runner | null = null
+  const persistProgress = (detail?: string) => {
+    const r = runnerRef
+    if (!r) return
+    const current = readMeta(meta.id)
+    if (!current) return
+    const running = r.state.steps.find((s) => s.status === 'running')
+    try {
+      if (current.status === 'ready') {
+        /* 与首次编译同一条纪律：装订自己把 meta 写成了 ready，
+           收尾时只把 steps 补齐，否则 assemble 会永远停在 running。 */
+        writeMeta({ ...current, steps: r.state.steps.map((s) => ({ ...s })) })
+        return
+      }
+      writeMeta({
+        ...current,
+        progress: r.state.progress,
+        ...(running ? { stage: detail ? `${running.label} · ${detail}` : running.label } : {}),
+        steps: r.state.steps.map((s) => ({ ...s })),
+        updatedAt: nowIso(),
+      })
+    } catch {
+      /* 进度写不进去不该让续编挂掉 */
+    }
+  }
+  const emitWithProgress = (event: CompileEvent) => {
+    emit(event)
+    if (event.type === 'step') persistProgress()
+  }
+  const runner = makeRunner(EXTEND_STEPS, emitWithProgress, options.onProgress)
+  runnerRef = runner
   const { log, step, artifact } = runner
   let spentTokens = 0
   const spend = (trace: { tokens?: number }) => {
@@ -1643,6 +1855,25 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
   const blueprint = readBlueprint(meta.id)
   const bible = readBible(meta.id)
   if (!blueprint || !bible) throw new Error('这本书还没有编译过，没法续编。')
+
+  /* 续编也要能断点续跑：新章节可能有几百场，逐场写选项要一两个钟头，
+     中途断了不能从头再来。指纹只认「续编到的章数」，与首次编译互不干扰。 */
+  const extFingerprint = `extend|${meta.id}|${meta.stats.sourceChars}`
+  const extRecipe = buildRecipe(options.settings)
+  const savedExt = readExtendCheckpoint(meta.id, extFingerprint, recipeKeyOf(extRecipe))
+  let extCp: Checkpoint = savedExt ?? newCheckpoint(extFingerprint, options.chapters ?? 0, extRecipe)
+  const saveExtCp = () => {
+    try {
+      extCp.savedAt = nowIso()
+      writeExtendCheckpoint(meta.id, extCp)
+    } catch {
+      /* 断点写不进去不该让续编挂掉 */
+    }
+  }
+  if (savedExt) log('compiler', 'info', `接着上次的续编断点往下走（${savedExt.savedAt}）`)
+  /* 续编一旦开跑就把断点建起来：哪怕第一次落盘之前就断了，也能从空断点识别出「有人在续编」 */
+  if (options.chapters) extCp.chapters = options.chapters
+  saveExtCp()
 
   const raw = options.text.trim()
   const allChapters = await step('chapters', 'splitter', async () => {
@@ -1713,6 +1944,9 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
 
   /* ── 逐场选项：只给新场景写，老场景的选项一个字都不碰 ── */
   await step('options', 'levelwright', async () => {
+    /* 续编也逐场落盘：新场景同样可能几百个，断一次会烧掉一整轮 */
+    extCp.branches = extCp.branches ?? {}
+    const extSaver = makeSaver(saveExtCp)
     const res = await planOptions({
       blueprint,
       locations: bible.locations,
@@ -1723,7 +1957,14 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
       spend,
       concurrency: tuning.concurrency,
       sceneIds: added.map((s) => s.id),
+      cache: extCp.branches,
+      onScene: (sceneId, branches) => {
+        extCp.branches![sceneId] = branches
+        extSaver.touch()
+        persistProgress(`已写 ${Object.keys(extCp.branches ?? {}).length} / ${added.length} 场的选项`)
+      },
     })
+    extSaver.flush()
     log('levelwright', 'info', `新场景写了 ${res.branches} 条选项${res.fallback ? `（${res.fallback} 场用出口兜底）` : ''}`)
     artifact(
       'options',
@@ -1871,6 +2112,12 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
   })
 
   await step('validate', 'arbiter', async () => {
+    /* 新章节里同样会有「指向本场」的章末选项；上一卷最后一场现在有了下一场，
+       以前没处接的也一并收掉。 */
+    const looped = repairSelfLoops(blueprint)
+    if (looped) {
+      log('compiler', 'info', `收掉了 ${looped} 条「指向本场」的章末选项：已改成接到主线的下一场`)
+    }
     const issues = await validateBlueprint({ blueprint, backend, runner, signal, spend, only: addedIds })
     if (!issues.length) log('arbiter', 'info', '新旧接缝没有发现结构性问题')
   })
@@ -1890,6 +2137,9 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
         turns: meta.stats.turns ?? 0,
       },
       coverage: continuation,
+      progress: 100,
+      stage: undefined,
+      resumable: false,
       ...(adaptation ? { adaptation, adaptationApplied: (meta.adaptationApplied ?? 0) + adaptRes.applied } : {}),
     }
     writeMeta(done)
@@ -1900,6 +2150,12 @@ export async function extendCompile(options: ExtendOptions): Promise<ProjectMeta
   })
 
   runner.finish()
+  /* 续编完事也把断点清掉：下次续编是新的一段，不该复用上一段的场景选项 */
+  try {
+    clearExtendCheckpoint(meta.id)
+  } catch {
+    /* 清不掉不影响结果 */
+  }
   emit({ type: 'done', meta: finalMeta })
   return finalMeta
 }

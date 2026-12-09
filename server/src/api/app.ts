@@ -24,6 +24,7 @@ import type {
 } from '../../../shared/types.ts'
 import { talentSummary } from '../../../shared/types.ts'
 import { runCompile, extendCompile } from '../pipeline/compile.ts'
+import { resumeInfo } from '../pipeline/checkpoint.ts'
 import { auditBlueprint } from '../pipeline/audit.ts'
 import { classifyFailure } from '../pipeline/failure.ts'
 import { splitNovel } from '../pipeline/chapters.ts'
@@ -41,7 +42,7 @@ import {
   rejectProposal,
   removeBranch,
   removeScene,
-  repairBranchIds,
+  repairBlueprint,
   splitScene,
   suggestBranches,
   updateBranch,
@@ -216,15 +217,70 @@ api.delete('/prompts', (c) => c.json({ prompts: resetPrompts() }))
  */
 const activeCompiles = new Set<string>()
 
-/** 把僵尸 compiling 状态改成 error，让用户能点「重新编译」。 */
+/**
+ * 把僵尸 compiling 状态改成 error，让用户能点「重新编译」。
+ *
+ * 已经处于 error / draft 的项目也顺手补一次断点信息：这份 meta 可能是
+ * 旧版本写下的（那时还不知道断点在哪），刷新一次就能拿到「能不能接着编」。
+ */
+/**
+ * 把「永远转圈」的步骤收掉，返回是否改过。
+ *
+ * meta.steps 是编译时顺手写下的进度快照，有两种情况会停在 running：
+ * 1. 工程其实已经编完（status=ready）。装订那一步自己先把 meta 写成了 ready，
+ *    runner 随后发出的「assemble 完成」就写不进去了——于是刷新页面永远看到
+ *    最后一步还在转。
+ * 2. 编译被中断（服务重启 / 页面关掉）：那一步确实没跑完。
+ *
+ * 前者按完成记（时长用 meta 的落盘时间算，和 runner 的算法一致），
+ * 后者按中断记，免得用户对着一个不会动的转圈猜发生了什么。
+ */
+function settleSteps(meta: ProjectMeta, interrupted: boolean): boolean {
+  if (!meta.steps?.some((s) => s.status === 'running')) return false
+  const at = Date.parse(meta.updatedAt) || Date.now()
+  const steps = meta.steps.map((s) => {
+    if (s.status !== 'running') return s
+    const endedAt = at
+    return interrupted
+      ? { ...s, status: 'error' as const, endedAt, note: '上次编译在这一步中断' }
+      : {
+          ...s,
+          status: 'done' as const,
+          endedAt,
+          note: `${((endedAt - (s.startedAt ?? endedAt)) / 1000).toFixed(1)}s`,
+        }
+  })
+  meta.steps = steps
+  return true
+}
+
 function healMeta(meta: ProjectMeta): ProjectMeta {
-  if (meta.status !== 'compiling' || activeCompiles.has(meta.id)) return meta
+  if (meta.status !== 'compiling' || activeCompiles.has(meta.id)) {
+    if (meta.status === 'compiling') return meta
+    /* 只有编完的工程才能把残留的 running 当成「其实跑完了」；error / draft 都是没跑完 */
+    if (settleSteps(meta, meta.status !== 'ready')) writeMeta(meta)
+    if (meta.resumable !== undefined) return meta
+    const resume = resumeInfo(meta.id)
+    const patched: ProjectMeta = {
+      ...meta,
+      resumable: Boolean(resume),
+      ...(resume ? { resumeChapters: resume.chapters } : {}),
+    }
+    writeMeta(patched)
+    return patched
+  }
+  const resume = resumeInfo(meta.id)
   const healed: ProjectMeta = {
     ...meta,
     status: 'error',
-    error: '上次编译中断了（服务重启或页面关掉了）。点「重新编译」可以从头再来。',
+    resumable: Boolean(resume),
+    ...(resume ? { resumeChapters: resume.chapters } : {}),
+    error: resume
+      ? `上次编译中断了（服务重启或页面关掉了）。点「接着编」会从断点继续，已经编好的部分不会重跑。`
+      : '上次编译中断了（服务重启或页面关掉了）。点「重新编译」可以从头再来。',
     updatedAt: meta.updatedAt,
   }
+  settleSteps(healed, true)
   writeMeta(healed)
   return healed
 }
@@ -297,7 +353,11 @@ api.get('/projects/:id', (c) => {
   const raw = readMeta(id)
   if (!raw) return c.json({ error: '工程不存在' }, 404)
   const meta = healMeta(raw)
-  return c.json({ project: meta, bible: readBible(id), blueprint: readBlueprint(id) })
+  const blueprint = readBlueprint(id)
+  /* 编辑器、书架都从这个接口拿蓝图：顺手做一次数据修复（重复 id、章末死选项），
+     否则用户会在编辑器里对着一堆点不动的选项发愣。只改一次，之后是只读。 */
+  if (blueprint && repairBlueprint(blueprint)) writeBlueprint(id, blueprint)
+  return c.json({ project: meta, bible: readBible(id), blueprint })
 })
 
 api.delete('/projects/:id', (c) => {
@@ -335,10 +395,33 @@ api.get('/projects/:id/compile', async (c) => {
   const text = readNovel(id)
   if (!text.trim()) return c.json({ error: '原文为空' }, 400)
 
-  const limit = Number.parseInt(c.req.query('chapters') ?? '', 10)
-  const chapters = Number.isFinite(limit) && limit > 0 ? limit : undefined
+  /* 同一个工程不能同时跑两份编译：两个进程会抢着写同一份断点与蓝图。
+     页面刷新后想看进度，就该去读 meta 里的进度，而不是再发一次编译。 */
+  if (activeCompiles.has(id)) {
+    return c.json(
+      {
+        error: '这本书正在编译中',
+        compiling: true,
+        progress: meta.progress ?? 0,
+        stage: meta.stage,
+        steps: meta.steps ?? [],
+      },
+      409,
+    )
+  }
 
-  writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined })
+  const limit = Number.parseInt(c.req.query('chapters') ?? '', 10)
+  const asked = Number.isFinite(limit) && limit > 0 ? limit : undefined
+  /**
+   * 断点续编优先：断点的指纹把「编到第几章」算在内，同一段原文编 30 章
+   * 与编 100 章不是同一件事。上次编了 100 章、这次默认按 30 章重发，
+   * 指纹一变，那几十卷已经编好的内容就全作废了——所以只要断点在、
+   * 用户没有明确要求换个范围，就按断点记的章数接上去。
+   */
+  const resume = resumeInfo(id)
+  const chapters = asked ?? (resume ? resume.chapters : undefined)
+
+  writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined, progress: 0, stage: undefined })
   const settings = getSettings()
   activeCompiles.add(id)
 
@@ -363,6 +446,7 @@ api.get('/projects/:id/compile', async (c) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
+      const resume = resumeInfo(id)
       /* 连接断了不等于这本书编译失败：用户关了标签页、手机切了网络、或者客户端读超时，
          都会让 c.req.raw.signal 中止。这种情况把状态退回「还没编」，用户可以原样再点一次，
          而不是看到一条「编译失败」的红字和一份被写坏的 meta。 */
@@ -371,10 +455,21 @@ api.get('/projects/:id/compile', async (c) => {
           ...fresh,
           status: 'draft',
           error: undefined,
+          stage: undefined,
+          resumable: Boolean(resume),
+          ...(resume ? { resumeChapters: resume.chapters } : {}),
           updatedAt: nowIso(),
         })
       } else {
-        writeMeta({ ...fresh, status: 'error', error: truncate(message, 400), updatedAt: nowIso() })
+        writeMeta({
+          ...fresh,
+          status: 'error',
+          error: truncate(message, 400),
+          stage: undefined,
+          resumable: Boolean(resume),
+          ...(resume ? { resumeChapters: resume.chapters } : {}),
+          updatedAt: nowIso(),
+        })
         emit({ type: 'error', message, advice: classifyFailure(message, settings) })
       }
     } finally {
@@ -406,6 +501,12 @@ api.get('/projects/:id/extend', async (c) => {
   if (total && already >= total) {
     return c.json({ error: '全书已经都编进去了，没有新的章节可以续编。' }, 400)
   }
+  if (activeCompiles.has(id)) {
+    return c.json(
+      { error: '这本书正在编译中', compiling: true, progress: meta.progress ?? 0, stage: meta.stage, steps: meta.steps ?? [] },
+      409,
+    )
+  }
 
   writeMeta({ ...meta, status: 'compiling', updatedAt: nowIso(), error: undefined })
   const settings = getSettings()
@@ -431,7 +532,7 @@ api.get('/projects/:id/extend', async (c) => {
       const message = err instanceof Error ? err.message : String(err)
       const fresh = readMeta(id) ?? meta
       /* 续编断了不能把整本书退回失败态：前半本还是能玩的。 */
-      writeMeta({ ...fresh, status: 'ready', error: undefined, updatedAt: nowIso() })
+      writeMeta({ ...fresh, status: 'ready', error: undefined, stage: undefined, progress: 100, updatedAt: nowIso() })
       if (!c.req.raw.signal.aborted) {
         emit({ type: 'error', message, advice: classifyFailure(message, settings) })
       }
@@ -548,7 +649,7 @@ api.post('/projects/:id/sessions', async (c) => {
   const bible = readBible(id)
   const blueprint = readBlueprint(id)
   if (!meta || !bible || !blueprint) return c.json({ error: '工程尚未编译完成' }, 400)
-  if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
+  if (repairBlueprint(blueprint)) writeBlueprint(id, blueprint)
 
   const body = (await c.req.json().catch(() => ({}))) as { title?: unknown; avatarId?: unknown; talentId?: unknown }
   const wanted = typeof body.title === 'string' ? body.title.trim().replace(/\s+/g, ' ').slice(0, 40) : ''
@@ -664,7 +765,7 @@ api.post('/projects/:id/sessions/:sid/read', (c) => {
   if (!bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
   if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
   try {
-    const result = readOn({ session, bible, blueprint })
+    const result = readOn({ session, bible, blueprint, maxTurns: getSettings().maxTurns })
     writeSession(session)
     return c.json({
       state: result.state,
@@ -674,6 +775,7 @@ api.post('/projects/:id/sessions/:sid/read', (c) => {
       checkpoint: result.checkpoint ?? null,
       remaining: result.remaining,
       choices: result.choices,
+      ...(result.ending ? { ending: result.ending } : {}),
     } satisfies ReadResponse)
   } catch (err) {
     if (err instanceof PlayError) return c.json({ error: err.message }, 400)
@@ -690,7 +792,7 @@ api.post('/projects/:id/sessions/:sid/turn', async (c) => {
   const session = readSession(projectId, sessionId)
   if (!meta || !bible || !blueprint || !session) return c.json({ error: '存档或蓝图不存在' }, 404)
   if (session.state.endingId) return c.json({ error: '故事已经结束，请开始新的存档' }, 400)
-  if (repairBranchIds(blueprint)) writeBlueprint(projectId, blueprint)
+  if (repairBlueprint(blueprint)) writeBlueprint(projectId, blueprint)
 
   const body = (await c.req.json().catch(() => ({}))) as { choiceId?: string }
   const choiceId = (body.choiceId ?? '').trim()
@@ -724,8 +826,9 @@ function needBlueprint(id: string) {
   const meta = readMeta(id)
   const blueprint = readBlueprint(id)
   if (!meta || !blueprint) return null
-  // 老数据可能有重复的分支 id（早期「AI 补分支」的 bug），读的时候顺手修掉
-  if (repairBranchIds(blueprint)) writeBlueprint(id, blueprint)
+  // 老数据可能有重复的分支 id（早期「AI 补分支」的 bug），也可能有「章末选项指向本场」
+  // 的死选项（玩家选了只会原地打转）——读的时候顺手修掉
+  if (repairBlueprint(blueprint)) writeBlueprint(id, blueprint)
   return { meta, blueprint }
 }
 
